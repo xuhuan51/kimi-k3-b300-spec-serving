@@ -1,0 +1,20 @@
+{
+  "tag": "dspark_c64_8k512",
+  "concurrency": 64,
+  "num_requests": 128,
+  "ok_requests": 128,
+  "wall_s": 234.066,
+  "total_in_tokens": 910593,
+  "total_out_tokens": 65027,
+  "out_tok_s": 277.81,
+  "ttft_p50_s": 46.717,
+  "ttft_p95_s": 98.82,
+  "tpot_p50_ms": 105.33,
+  "tpot_p95_ms": 181.66,
+  "e2e_p50_s": 99.117,
+  "e2e_p95_s": 164.165,
+  "profile_triggered": {
+    "done": true,
+    "resp": "200: Start profiling.\n"
+  }
+}

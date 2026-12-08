@@ -1,0 +1,20 @@
+{
+  "tag": "opt_compact_c128_2k512",
+  "concurrency": 128,
+  "num_requests": 128,
+  "ok_requests": 128,
+  "wall_s": 91.167,
+  "total_in_tokens": 228264,
+  "total_out_tokens": 65027,
+  "out_tok_s": 713.28,
+  "ttft_p50_s": 20.748,
+  "ttft_p95_s": 64.156,
+  "tpot_p50_ms": 67.44,
+  "tpot_p95_ms": 116.53,
+  "e2e_p50_s": 69.897,
+  "e2e_p95_s": 89.33,
+  "profile_triggered": {
+    "done": false,
+    "resp": null
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "tag": "c32_prof",
+  "concurrency": 32,
+  "num_requests": 64,
+  "ok_requests": 64,
+  "wall_s": 139.899,
+  "total_in_tokens": 453249,
+  "total_out_tokens": 32259,
+  "out_tok_s": 230.59,
+  "ttft_p50_s": 9.236,
+  "ttft_p95_s": 35.609,
+  "tpot_p50_ms": 97.76,
+  "tpot_p95_ms": 189.15,
+  "e2e_p50_s": 69.46,
+  "e2e_p95_s": 112.981,
+  "profile_triggered": {
+    "done": true,
+    "resp": "200: Start profiling.\n"
+  }
+}

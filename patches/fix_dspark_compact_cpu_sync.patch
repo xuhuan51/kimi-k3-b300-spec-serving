@@ -1,0 +1,31 @@
+--- /data/lgl_dspark/sglang_ref/speculative/dspark_components/dspark_verify.py	2026-12-08 10:46:02.769774297 +0800
++++ /data/lgl_dspark/patches/dspark_verify.py	2026-12-08 13:34:43.464412353 +0800
+@@ -410,15 +410,19 @@
+         batch.out_cache_loc = ragged_window.verify_cache_loc
+         seq_lens_cpu_backup = batch.seq_lens_cpu
+         seq_lens_sum_backup = batch.seq_lens_sum
+-        if seq_lens_cpu_backup is not None:
+-            verify_lens_cpu = (
+-                layout.verify_lens_cpu
+-                if layout.verify_lens_cpu is not None
+-                else layout.verify_lens.cpu().tolist()
+-            )
+-            batch.seq_lens_cpu = seq_lens_cpu_backup + torch.tensor(
+-                verify_lens_cpu, dtype=seq_lens_cpu_backup.dtype
+-            )
++        if (
++            seq_lens_cpu_backup is not None
++            and not self._verify_backend_self_adds_seq_lens()
++        ):
++            if layout.verify_lens_cpu is not None:
++                batch.seq_lens_cpu = seq_lens_cpu_backup + torch.tensor(
++                    layout.verify_lens_cpu, dtype=seq_lens_cpu_backup.dtype
++                )
++            else:
++                # Device-only CUDA graph path: avoid GPU->CPU sync via
++                # layout.verify_lens.cpu().tolist(); use the safe per-row cap.
++                upper = int(layout.cap or self.verify_num_draft_tokens)
++                batch.seq_lens_cpu = seq_lens_cpu_backup + upper
+             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+ 
+         return self._forward_prepared_verify(

@@ -1,0 +1,20 @@
+{
+  "tag": "m360_dspark_c64_2k512",
+  "concurrency": 64,
+  "num_requests": 128,
+  "ok_requests": 128,
+  "wall_s": 121.785,
+  "total_in_tokens": 228264,
+  "total_out_tokens": 64880,
+  "out_tok_s": 532.74,
+  "ttft_p50_s": 4.944,
+  "ttft_p95_s": 23.726,
+  "tpot_p50_ms": 88.22,
+  "tpot_p95_ms": 149.84,
+  "e2e_p50_s": 50.978,
+  "e2e_p95_s": 91.747,
+  "profile_triggered": {
+    "done": true,
+    "resp": "200: Start profiling.\n"
+  }
+}

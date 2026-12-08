@@ -10,5 +10,9 @@ logs/
 benchmark/*/runs/
 benchmark/*/runtime/
 .experiment.lock
+traces/
+*.trace.json.gz
+*.nsys-rep
+*.sqlite
 
 .DS_Store

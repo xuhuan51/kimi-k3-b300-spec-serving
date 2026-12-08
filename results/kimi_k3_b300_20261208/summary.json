@@ -1,0 +1,136 @@
+{
+  "date": "2026-12-08",
+  "hardware": "8x NVIDIA B300 SXM6 AC (275 GiB, CUDA 13.2, GPU 1 NVLink inactive -> NCCL)",
+  "model": "moonshotai/Kimi-K3 MXFP4 + RadixArk/Kimi-K3-DSpark (gamma=7, verify_window=8, ReplaySSM)",
+  "image": "lmsysorg/sglang:v0.5.22-cu130 (sha256:b7df4d07a9200eafde320a0ccd5de2efd0c4c047c8116f3233c7fd582c319db5)",
+  "upstream_prs": [
+    {
+      "number": 56251,
+      "url": "https://github.com/sgl-project/sglang/pull/56251",
+      "title": "[Perf] speculative: Avoid D2H sync in DSpark _run_ragged when backend skips CPU seq_lens"
+    },
+    {
+      "number": 56258,
+      "url": "https://github.com/sgl-project/sglang/pull/56258",
+      "title": "[Fix] mem_cache: Count Mamba state cache reservation in the KV budget hint"
+    }
+  ],
+  "nccl_8gpu_allreduce_bf16_hidden7168_us": [
+    { "tokens": 8, "mib": 0.11, "latency_us": 95.8 },
+    { "tokens": 128, "mib": 1.75, "latency_us": 345.7 },
+    { "tokens": 256, "mib": 3.50, "latency_us": 424.3 },
+    { "tokens": 512, "mib": 7.00, "latency_us": 509.2 },
+    { "tokens": 1024, "mib": 14.00, "latency_us": 774.8 },
+    { "tokens": 4096, "mib": 56.00, "latency_us": 2340.9 }
+  ],
+  "trace_breakdown_true_bs64_11steps_ms": {
+    "static_m360": {
+      "total_kernel_ms": 2485.52,
+      "nccl_comm_ms": 1674.24,
+      "moe_mxfp4_ms": 630.16,
+      "mla_attn_ms": 52.35,
+      "kda_replayssm_ms": 45.94,
+      "other_total_ms": 181.12
+    },
+    "compact_opt_m360": {
+      "total_kernel_ms": 1964.42,
+      "nccl_comm_ms": 1281.00,
+      "moe_mxfp4_ms": 485.60,
+      "mla_attn_ms": 52.16,
+      "kda_replayssm_ms": 48.78,
+      "other_total_ms": 197.82
+    }
+  },
+  "c128_2k512_four_arm": [
+    {
+      "arm": "nospec_m360",
+      "peak_running": 70,
+      "out_tok_s": 553.58,
+      "peak_decode_tok_s": 857.2,
+      "ttft_p50_s": 19.928,
+      "tpot_p50_ms": 92.24,
+      "tpot_p95_ms": 112.81,
+      "e2e_p95_s": 116.532
+    },
+    {
+      "arm": "default_dspark_m197_capped39",
+      "peak_running": 39,
+      "out_tok_s": 585.44,
+      "peak_decode_tok_s": 908.4,
+      "ttft_p50_s": 43.048,
+      "tpot_p50_ms": 52.58,
+      "tpot_p95_ms": 80.02,
+      "e2e_p95_s": 108.189
+    },
+    {
+      "arm": "static_dspark_m360",
+      "peak_running": 72,
+      "out_tok_s": 695.96,
+      "peak_decode_tok_s": 1267.8,
+      "ttft_p50_s": 20.914,
+      "tpot_p50_ms": 69.79,
+      "tpot_p95_ms": 119.37,
+      "e2e_p95_s": 91.887
+    },
+    {
+      "arm": "compact_sps_syncfree_m360",
+      "peak_running": 71,
+      "out_tok_s": 713.28,
+      "peak_decode_tok_s": 1516.0,
+      "ttft_p50_s": 20.748,
+      "tpot_p50_ms": 67.44,
+      "tpot_p95_ms": 116.53,
+      "e2e_p95_s": 89.33
+    }
+  ],
+  "c64_8k512_four_arm": [
+    {
+      "arm": "nospec_m360",
+      "peak_running": 64,
+      "out_tok_s": 290.11,
+      "peak_decode_tok_s": 817.4,
+      "ttft_p50_s": 40.363,
+      "ttft_p95_s": 70.488,
+      "tpot_p50_ms": 143.03,
+      "tpot_p95_ms": 204.34,
+      "e2e_p50_s": 111.84,
+      "e2e_p95_s": 113.468
+    },
+    {
+      "arm": "default_dspark_m197_capped39",
+      "peak_running": 38,
+      "out_tok_s": 277.81,
+      "peak_decode_tok_s": 962.9,
+      "ttft_p50_s": 46.717,
+      "ttft_p95_s": 98.82,
+      "tpot_p50_ms": 105.33,
+      "tpot_p95_ms": 181.66,
+      "e2e_p50_s": 99.117,
+      "e2e_p95_s": 164.165
+    },
+    {
+      "arm": "static_dspark_m360",
+      "peak_running": 58,
+      "out_tok_s": 303.48,
+      "peak_decode_tok_s": 1312.3,
+      "ttft_p50_s": 16.827,
+      "ttft_p95_s": 64.522,
+      "tpot_p50_ms": 138.68,
+      "tpot_p95_ms": 276.62,
+      "e2e_p50_s": 95.698,
+      "e2e_p95_s": 164.847
+    },
+    {
+      "arm": "compact_sps_syncfree_m360",
+      "peak_running": 60,
+      "out_tok_s": 310.33,
+      "peak_decode_tok_s": 1163.6,
+      "ttft_p50_s": 15.754,
+      "ttft_p95_s": 64.774,
+      "tpot_p50_ms": 136.8,
+      "tpot_p95_ms": 235.19,
+      "e2e_p50_s": 94.721,
+      "e2e_p95_s": 168.988
+    }
+  ]
+}

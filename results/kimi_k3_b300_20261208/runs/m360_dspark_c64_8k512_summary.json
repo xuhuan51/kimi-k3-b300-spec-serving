@@ -1,0 +1,20 @@
+{
+  "tag": "m360_dspark_c64_8k512",
+  "concurrency": 64,
+  "num_requests": 128,
+  "ok_requests": 128,
+  "wall_s": 212.972,
+  "total_in_tokens": 910593,
+  "total_out_tokens": 64632,
+  "out_tok_s": 303.48,
+  "ttft_p50_s": 16.827,
+  "ttft_p95_s": 64.522,
+  "tpot_p50_ms": 138.68,
+  "tpot_p95_ms": 276.62,
+  "e2e_p50_s": 95.698,
+  "e2e_p95_s": 164.847,
+  "profile_triggered": {
+    "done": false,
+    "resp": null
+  }
+}

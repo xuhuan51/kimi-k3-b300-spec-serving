@@ -1,0 +1,20 @@
+{
+  "tag": "dspark_c32_2k512",
+  "concurrency": 32,
+  "num_requests": 64,
+  "ok_requests": 64,
+  "wall_s": 65.844,
+  "total_in_tokens": 114685,
+  "total_out_tokens": 32162,
+  "out_tok_s": 488.46,
+  "ttft_p50_s": 2.716,
+  "ttft_p95_s": 9.933,
+  "tpot_p50_ms": 49.53,
+  "tpot_p95_ms": 80.21,
+  "e2e_p50_s": 28.717,
+  "e2e_p95_s": 45.261,
+  "profile_triggered": {
+    "done": false,
+    "resp": null
+  }
+}

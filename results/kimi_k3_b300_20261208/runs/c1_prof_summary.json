@@ -1,0 +1,20 @@
+{
+  "tag": "c1_prof",
+  "concurrency": 1,
+  "num_requests": 3,
+  "ok_requests": 3,
+  "wall_s": 50.663,
+  "total_in_tokens": 22105,
+  "total_out_tokens": 1536,
+  "out_tok_s": 30.32,
+  "ttft_p50_s": 1.335,
+  "ttft_p95_s": 27.51,
+  "tpot_p50_ms": 7.1,
+  "tpot_p95_ms": 26.62,
+  "e2e_p50_s": 4.96,
+  "e2e_p95_s": 41.113,
+  "profile_triggered": {
+    "done": true,
+    "resp": "200: Start profiling.\n"
+  }
+}

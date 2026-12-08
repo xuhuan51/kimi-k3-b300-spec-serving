@@ -1,29 +1,31 @@
 <h1 align="center">DSpark Serving Benchmark</h1>
 
 <p align="center">
-  <strong>Kimi-K3 在 NVIDIA B300 上的投机解码性能实测</strong>
+  <strong>Kimi-K3 在 NVIDIA B300 上的投机解码性能实测与高并发优化</strong>
 </p>
 
 <p align="center">
-  8× B300 &nbsp;·&nbsp; Kimi-K3 MXFP4 &nbsp;·&nbsp; SGLang &nbsp;·&nbsp; ReplaySSM
+  8× B300 &nbsp;·&nbsp; Kimi-K3 MXFP4 &nbsp;·&nbsp; SGLang &nbsp;·&nbsp; ReplaySSM &nbsp;·&nbsp; Compact Ragged Verify
 </p>
 
 <p align="center">
   <a href="#性能对照">性能对照</a> &nbsp;·&nbsp;
+  <a href="#高并发剖析与二次优化">高并发优化</a> &nbsp;·&nbsp;
   <a href="#实验复现">实验复现</a> &nbsp;·&nbsp;
-  <a href="results/kimi_k3_b300_20261128/README.md">实验记录</a> &nbsp;·&nbsp;
+  <a href="results/kimi_k3_b300_20261208/README.md">优化记录</a> &nbsp;·&nbsp;
   <a href="README.md">English</a>
 </p>
 
 ---
 
-在相同模型、节点与负载下，对比原生 DSpark 和常规自回归解码，验证不同客户端并发下的吞吐与延迟收益。
+在相同模型、节点与负载下，对比原生 DSpark 与自回归解码，并通过逐 Kernel Trace 剖析解决高并发下的 Mamba 状态池并发锁死、无效草稿验证开销及 Ragged Verify 热路径同步阻塞。
 
 <table>
   <tr>
-    <td align="center" width="33%"><h2>4.16×</h2>输出吞吐<br/><sub>并发 1</sub></td>
-    <td align="center" width="33%"><h2>−82.2%</h2>TPOT P50<br/><sub>并发 1</sub></td>
-    <td align="center" width="33%"><h2>+57.9%</h2>输出吞吐<br/><sub>并发 32</sub></td>
+    <td align="center" width="25%"><h2>4.16×</h2>输出吞吐<br/><sub>并发 1（−82.2% TPOT）</sub></td>
+    <td align="center" width="25%"><h2>1,516 tok/s</h2>稳态解码峰值<br/><sub>并发 128（较默认 +66.9%）</sub></td>
+    <td align="center" width="25%"><h2>−21.0%</h2>纯解码 GPU 耗时<br/><sub>AllReduce −23.5% · MoE −22.9%</sub></td>
+    <td align="center" width="25%"><h2>2 PRs</h2>上游贡献<br/><sub>SGLang #56251 · #56258</sub></td>
   </tr>
 </table>
 
@@ -39,46 +41,68 @@
 
 吞吐按 8 卡整机实际输出 token 计算；TPOT 为首 token 之后每个输出 token 的平均耗时；草稿接受率按成功请求的实际接受数与提议数之和计算。
 
-**高并发下的性能权衡：** C32 的 TPOT P50 从 68.60 降至 48.56 ms，但端到端 P95 仍约为 95 秒（94.74 → 95.15 s）。DSpark 组 45 次调度采样中有 41 次存在等待请求。在相同静态显存比例（0.85）下，单卡 KDA 状态池从 280 降至 197 槽，目标模型 MLA KV 池从 637,888 降至 562,432 token。现有证据尚不足以确定尾延迟的具体成因。
+[首轮延迟及接受率数据](results/kimi_k3_b300_20261128/summary.json) · [C32 延迟分布与调度曲线](assets/kimi-k3-b300-c32.png) · [显存分配与启动日志](results/kimi_k3_b300_20261128/deployment)
 
-[完整延迟及接受率数据](results/kimi_k3_b300_20261128/summary.json) · [延迟分布与调度曲线](assets/kimi-k3-b300-c32.png) · [显存分配与启动日志](results/kimi_k3_b300_20261128/deployment)
+## 高并发剖析与二次优化
+
+针对首轮 C32 出现的排队积压（41/45 采样存在等待请求）与高并发加速衰减，在真实 ShareGPT 对话负载上采集 PyTorch Profiler 逐 Kernel Trace 并完成四臂对照优化：
+
+![高并发纯解码 GPU 耗时拆解与 C128 四臂吞吐对照](assets/kimi-k3-b300-high-conc-opt.svg)
+
+1. **逐 Kernel 瓶颈归因：** 纯稳态 Decode（`bs=64`）下，`NCCL AllReduce`（67.4%）与 `MXFP4 MoE GEMM`（25.4%）合计占 GPU 时间的 **92.8%**，而 `KDA + ReplaySSM` 状态更新仅占 **1.8%**。真实文本平均接受长度 `accept_len ≈ 3.8`，固定验证窗口（8 token）使过半通信与 MoE 计算消耗在被拒草稿上。
+2. **解除 Mamba 状态池并发锁（`39 → 72`）：** `DSPARK + ReplaySSM` 下单请求占用 5 个 FP32 Mamba 状态槽位，默认 `max_mamba_cache_size=197` 将实际运行并发硬截断为 `39`。调整显存池配比（`--max-mamba-cache-size 360 --mem-fraction-static 0.88`）后，运行上限提升至 `72`，8K/512 C64 的 TTFT P50 从 `46.72 s` 降至 `16.83 s`（**−64.0%**）。
+3. **Compact Ragged Verify + 本机 SPS 表 + 零同步修复：** 标定 8×B300 步耗代价表（[`sps_table_b300_k3.json`](patches/sps_table_b300_k3.json)），开启 `SGLANG_RAGGED_VERIFY_MODE=compact` 动态收缩高并发验证长度（`cap_len` 从低并发 `7.61` 自适应收缩至高并发 `2.94–4.22`，全程保持 CUDA Graph），并消除 `TargetVerifyExecutor._run_ragged` 每步误触发的 `verify_lens.cpu().tolist()` D2H 同步：
+
+| ShareGPT 负载 / 配置 | 峰值 `running` | 整机输出 token/s | 稳态峰值 token/s | TTFT P50 (s) | TPOT P50 / P95 (ms) | E2E P95 (s) |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: |
+| `2K/512 · C128` 关投机（`mamba=360`） | 70 | 553.58 | 857.2 | 19.93 | 92.24 / 112.81 | 116.53 |
+| `2K/512 · C128` 默认 DSpark（锁 39 并发） | 39 | 585.44 | 908.4 | 43.05 | 52.58 / 80.02 | 108.19 |
+| `2K/512 · C128` Static DSpark（`mamba=360`） | 72 | 695.96 | 1,267.8 | 20.91 | 69.79 / 119.37 | 91.89 |
+| **`2K/512 · C128` Compact + SPS + 零同步补丁** | **71** | **713.28 (+21.8%)** | **1,516.0 (+66.9%)** | **20.75** | **67.44 / 116.53** | **89.33** |
+| `8K/512 · C64` 默认 DSpark（锁 39 并发） | 38 | 277.81 | 962.9 | 46.72 | 105.33 / 181.66 | 164.17 |
+| **`8K/512 · C64` Compact + SPS + 零同步补丁** | **60** | **310.33 (+11.7%)** | **1,163.6** | **15.75 (−66.3%)** | **136.80 / 235.19** | 168.99 |
+
+**上游贡献：**
+- **[sgl-project/sglang#56251](https://github.com/sgl-project/sglang/pull/56251)** — `[Perf] speculative: Avoid D2H sync in DSpark _run_ragged when backend skips CPU seq_lens`
+- **[sgl-project/sglang#56258](https://github.com/sgl-project/sglang/pull/56258)** — `[Fix] mem_cache: Count Mamba state cache reservation in the KV budget hint`
+
+[完整二次优化记录与 Trace 拆解](results/kimi_k3_b300_20261208/README.md) · [结构化汇总 JSON](results/kimi_k3_b300_20261208/summary.json) · [补丁与 B300 SPS 代价表](patches)
 
 ## 实验配置
 
 | 项目 | 配置 |
 | --- | --- |
-| 硬件 | 单机 8× NVIDIA B300 |
-| 模型 / 引擎 | Kimi-K3 MXFP4 · SGLang v0.5.22-cu130 |
+| 硬件 | 单机 8× NVIDIA B300 SXM6 AC（275 GiB/卡，GPU 1 NVLink inactive → NCCL） |
+| 模型 / 引擎 | Kimi-K3 MXFP4（2.8T 总参） · SGLang v0.5.22-cu130 |
 | 并行方式 | TP8 / DCP1 · Prefill 与 Decode 共置 |
-| 投机解码 | 原生 DSpark · 匹配的草稿模型 · 7 个草稿 token · 验证窗口 8 · ReplaySSM |
-| 负载 | 8,192 输入 / 1,024 输出 token · 随机负载 · 种子 42 · 贪心采样 |
-| 测量 | C1 / C16 / C32 · 每组预热 64 个请求后清空前缀缓存 · 每组实测 128 个请求 · 六组全部完成 |
-
-**验证范围：** 2026-11-28 同一节点的一轮配对实验，通信预检发现 GPU 1 的 NVLink 为 inactive，两种模式沿用相同节点与 NCCL 配置。结果仅适用于本次负载及硬件条件；随机负载用于测量推理性能，不用于评估生成质量。
+| 投机解码 | 原生 DSpark · 7 个草稿 token · 验证窗口 8 · ReplaySSM · Compact Ragged Verify + SPS 代价表 |
+| 负载 | 首轮固定 8K/1K（C1/C16/C32） · 二轮真实 ShareGPT 2K/512 与 8K/512（C1–C128，贪心采样，种子 42） |
 
 ## 实验复现
 
-无需 GPU 即可复算归档指标：
+无需 GPU 即可复算归档指标与生成全部分析图：
 
 ```bash
 git clone https://github.com/xuhuan51/dspark-spec-serving-benchmark.git
 cd dspark-spec-serving-benchmark
 python3 benchmark/kimi_k3_b300/summarize_run.py results/kimi_k3_b300_20261128/runs
+python3 assets/plot_b300_results.py
+python3 assets/plot_b300_high_conc.py
 ```
 
-安装 Matplotlib 后重新生成详细分析图：
+对 SGLang 导出的 PyTorch Profiler `.trace.json.gz` 执行逐 Kernel 类别拆解：
 
 ```bash
-python3 assets/plot_b300_results.py
+python3 benchmark/kimi_k3_b300/analyze_trace.py /path/to/TP-0.trace.json.gz
 ```
 
-真机复跑需准备目标模型、草稿模型、固定版镜像与输入数据，参见[部署与复测步骤](reports/kimi_k3_b300_reference.md#复测步骤)。
+真机复跑参见[部署与复测步骤](reports/kimi_k3_b300_reference.md#复测步骤)。
 
 ## 实验资料
 
 | 资料 | 内容 |
 | --- | --- |
-| [完整实验记录](results/kimi_k3_b300_20261128/README.md) | 完整结果、测量口径及通信预检 |
-| [原始数据](results/kimi_k3_b300_20261128/runs) | 逐请求数据、GPU 采样与 Prometheus 指标 |
-| [部署日志](results/kimi_k3_b300_20261128/deployment) | 启动配置、拓扑及服务日志 |
-| [公开参考](results/kimi_k3_b300_20261108/README.md) | SGLang 公开数据采用输入＋输出 token/s/GPU 及模拟接受长度 4.5，不能直接与上文实测整机输出吞吐比较 |
+| [高并发剖析与二次优化（2026-12-08）](results/kimi_k3_b300_20261208/README.md) | 逐 Kernel Trace 拆解、Mamba 池解锁、Compact + SPS 四臂对照与 1s 监控时间序列 |
+| [首轮固定负载配对基线（2026-11-28）](results/kimi_k3_b300_20261128/README.md) | C1 / C16 / C32 完整结果、测量口径、拓扑及通信预检 |
+| [补丁与标定参数](patches) | B300 实测 SPS 步耗代价表与 Ragged Verify 零同步补丁 |
+| [公开参考](results/kimi_k3_b300_20261108/README.md) | SGLang 公开数据采用输入＋输出 token/s/GPU 及模拟接受长度 4.5，不能直接与实测整机输出吞吐比较 |
