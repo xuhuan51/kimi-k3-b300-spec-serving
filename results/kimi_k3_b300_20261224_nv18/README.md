@@ -31,7 +31,17 @@
 | **Arm 4 `dspark_compact_autosps` (Old)** | Compact (Triton KDA fallback, Auto-SPS broken), FP8 KV, `m360, 0.90, max_req=90` | 242.8 (3.61ms) | 910.4 (12.03ms) | 1,474.6 (1.46s / 31.78ms / 95.3%) | 2,185.6 (68.8% / 1,502.6) | 968.9 (19.38ms / 93.8%) | — |
 | **Arm 5 `dflash2`** | **DFlash2** (`block=8`, MLA `triton`), FP8 KV, FP32 SSM, `m360, 0.90, max_req=90` | 260.5 (2.60ms) | 962.7 (11.87ms) | 1,442.4 (1.46s / 33.42ms / 92.2%) | 2,171.9 (72.7% / 1,578.0) | 974.2 (17.92ms / 96.9%) | 842.8 (22.35ms / 38.34s) |
 | **Arm 6 `dspark_static_fp8`** | **Static DSpark**, FP8 KV, FP32 SSM, `m360, 0.90, max_req=90` | **312.3 (2.42ms)** | **1,021.2 (10.80ms)** | **1,571.3 (1.47s / 30.42ms / 96.1%)** | 2,336.9 (73.4% / 1,716.2) | 999.3 (16.69ms / 98.4%) | **900.6 (19.25ms / 36.19s)** |
-| **Arm 7 `dspark_compact_opt`** | **Compact + CuTeDSL Ragged KDA + Fixed Auto-SPS (#56290)**, FP8 KV, FP32 SSM, `m360, 0.90, max_req=90` | 277.6 (2.94ms) | 976.3 (11.16ms) | 1,552.5 (**1.45s / 29.71ms** / 94.5%) | **2,374.2 (75.8% / 1,799.2)** | **1,001.8 (16.86ms / 98.4%)** | 886.5 (21.63ms / 36.49s) |
+| **Arm 7 `dspark_compact_opt`** | **Compact + CuTeDSL Ragged KDA + Fixed Auto-SPS (#56290)**, FP8 KV, FP32 SSM, `m360, 0.90, max_req=90` | 277.6 (2.94ms) | 976.3 (11.16ms) | 1,552.5 (**1.45s / 29.71ms** / 94.5%) | 2,374.2 (75.8% / 1,799.2) | 1,001.8 (16.86ms / 98.4%) | 886.5 (21.63ms / 36.49s) |
+| **Arm 8 `dspark_compact_ctx_sps`** | **Arm 7 + Diverse-Router & Context-Aware Auto-SPS (`kv_slope=22.86ns/tok`)** | 277.5 (2.94ms) | 956.6 (11.68ms) | 1,547.7 (1.50s / 29.99ms / 95.3%) | **2,387.5 (76.6% / 1,827.9)** | **1,005.5 (16.17ms / 98.4%)** | 884.1 (**19.15ms** / 36.65s) |
+| **Arm 9 `ep8_megamoe_compact`** | **EP8 DeepGEMM `fp8_fp4_mega_moe` + `shared-tp=8`** + Arm 8 overlay, `ctx=65536` (`1.30M` KV) | 129.8 (6.24ms) | 648.9 (17.58ms) | 970.5 (2.88s / 46.65ms / 57.0%) | 1,528.5 (43.8% / 668.7) | 915.2 (24.54ms / 82.8%) | 493.2 (34.35ms / 65.70s) |
+| **Arm 10 `dcp4_longctx`** | **TP8 + DCP=4 (`cutedsl_mla`, `3.30M` logical KV)**, Static DSpark, FP8 KV, `ctx=65536` | — | — | — | — | — | 884.4 (20.27ms / 36.58s) |
+
+### Extended Long-Context Sweep (`16K / 32K / 64K`, `ctx=65536`)
+
+| Arm | Logical KV Pool | `c32_16k1k` tok/s (TPOT / SLA) | `c16_32k1k` tok/s (TPOT / E2E P95 / SLA) | `c8_64k1k` tok/s (TPOT / E2E P95 / SLA) |
+| :--- | :---: | :---: | :---: | :---: |
+| **Arm 9 `ep8_megamoe_compact`** (`DCP=1`) | `1.30M` tokens | 493.2 (34.35ms / 12.5%) | 263.7 (29.89ms / 61.95s / 37.5%) | 133.1 (25.09ms / 61.54s / 50.0%) |
+| **Arm 10 `dcp4_longctx`** (`DCP=4`) | **`3.30M` tokens (3.0×)** | **884.4 (20.27ms / 84.4%)** | **473.1 (15.59ms / 34.44s / 100%)** | **273.7 (13.34ms / 29.93s / 100%)** |
 
 *\*Arm 3 allowed `max_running_requests=128` (no queueing at C128) at the cost of BF16 SSM forcing KDA Triton fallback and shrinking KV pool via `m640`.*
 
@@ -58,8 +68,17 @@ Per-call and cross-rank (TP0–TP7) decomposition of Arm 4's `c64_8k1k` trace pr
 ### Finding 3: Why DSpark Sweeps DFlash2 6–0 on Kimi-K3
 Under identical Target/KV/SSM settings (`Arm 6/7` vs `Arm 5`), DSpark beats DFlash2 on all 6 workloads (`+6.1%` to `+19.9%`). Trace comparison on `c64_8k1k` exposes the exact cause: DFlash2's 6-layer MLA `sliding_attention` draft requires `--speculative-draft-attention-backend triton`, spending **`13.2 ms/step`** in `_fwd_kernel` (`60x, avg 2,194.5 µs`), whereas DSpark's dense MQA draft runs `trtllm_mha` in **`0.56 ms/step`** (**23× faster**), while also achieving slightly higher `accept_len` (`4.08` vs `3.98`).
 
-### Finding 4: Auto-SPS (`#56290`) Short- vs Long-Context Behavior & Next Optimization
-Fixing the misplaced `_maybe_install_auto_profiled_sps_table()` call in `dspark_worker_v2.py` successfully installed the 28-tier Auto-SPS cost table (`8->9.66ms .. 64->15.25ms ..`).
-- On **compute-bound short context (`c128_2k512`, `qps2_2k512`)**, Auto-SPS budget trimming matches the empty-KV profiled cost curve and **beats `dspark_static_fp8` outright** (`2,374.2` vs `2,336.9 tok/s`, TPOT `19.54` vs `20.70 ms`, SLA Goodput `+4.8%`).
-- On **long context (`8K/16K`)**, empty-KV auto-profiling underestimates the fixed MLA attention cost (`T_mla(kv_len)`), causing slight over-trimming (`accept_len: 4.08 → 3.62`) and leaving `~1.2%–1.5%` on the table vs `dspark_static_fp8`.
-- **Next-Gen Improvement**: Add **Context-Aware Auto-SPS** (`T_step(kv_len, tokens) = T_profiled(tokens) + T_mla_fixed(kv_len)`), which preserves full `c128_2k512` compact wins while keeping `accept_len = 4.08` on `8K–64K` long contexts.
+### Finding 4: Diverse-Router + Context-Aware Auto-SPS (`patches/0003-context-aware-diverse-router-autosps.patch`)
+- **Two Root Causes Found in Vanilla `#56290` Auto-Profiling**:
+  1. **All-Zero Input Routing Collapse**: During capture profiling, all-zero `input_ids` routed all 512 tokens to the exact same 16 experts (out of Kimi-K3's 896 routed experts), timing the 512-token verify graph at only `31.59 ms` (>2× below real serving). Injecting deterministic diverse `input_ids` corrected the 512-token tier to **`48.57 ms`** (`576 -> 50.59 ms`).
+  2. **Empty-KV Fixed Cost Omission**: Adding a single post-capture KV probe (`kv_probe_len=4096`) automatically calibrated **`kv_slope = 22.86 ns/tok`** (broadcast from TP0 to all TP ranks and evaluated with TP-deterministic `batch.seq_lens_sum`, 0 runtime sync).
+- **Measured Gains (Arm 8 `dspark_compact_ctx_sps`)**: Set new all-time records on `c128_2k512` (**`2,387.5 tok/s`**, SLA Goodput **`1,827.9 tok/s` / 76.6%**, **+6.5%** vs `static_fp8`), `qps2_2k512` (**`1,005.5 tok/s`**, TPOT **`16.17 ms`**, E2E P95 **`14.17s`**), and `c32_16k1k` TPOT (**`19.15 ms`**, beating both `static_fp8` `19.25 ms` and Arm 7 `21.63 ms`).
+
+### Finding 5: Single-Node 8×B300 Architecture Verdict — TP8 vs EP8 MegaMoE & DCP4 Long Context
+- **TP8 Strictly Beats EP8 MegaMoE on Single-Node 8×B300 (+45% to +114%)**: `ep8_megamoe_compact` successfully loaded Kimi-K3 into DeepGEMM `fp8_fp4_mega_moe` with `--shared-experts-tp-size 8` (194.15 GB weights, `1.30M` KV tokens), but Trace analysis proved two structural bottlenecks on single-node B300: (1) `K3 SP collective` lacks a B300 SXM6 tuning table and MegaMoE disables `K3 AR Fusion`, forcing 3,690 NCCL ReduceScatter/AllGather calls (`144.5 ms/10step`, 2.1× slower than TP8 MNNVL AR fusion); (2) `sm100_fp8_fp4_mega_moe_impl` (`316.7 ms`) trailed TP8 `flashinfer_mxfp4` (`301.0 ms`) with higher small-batch startup floor (`tier=8`: `23.62 ms` vs TP8 `10.20 ms`).
+- **DCP=4 Unlocks 3.30M KV Pool & 100% SLA Across 32K–64K**: `dcp4_longctx` (`cutedsl_mla` + Static DSpark) tripled logical KV capacity to **`3,299,328` tokens**, achieving **`473.1 tok/s`** (`15.59 ms` TPOT, **100% SLA**) on `c16_32k1k` and **`273.7 tok/s`** (`13.34 ms` TPOT, `29.93s` E2E P95, **100% SLA**) on `c8_64k1k` — **2.06×** faster than EP8 MegaMoE.
+
+## 4. Upstream SGLang PRs
+- **[PR #61283](https://github.com/sgl-project/sglang/pull/61283)**: `[Perf] kda: Enable fused CuTeDSL verify kernel for compact ragged verify` (merged-ready on `main`, single-GPU B300 unit tests + 8×B300 E2E verified).
+- **[PR #56290](https://github.com/sgl-project/sglang/pull/56290)**: `[Feat] speculative: Auto-profile DSpark SPS cost table from captured ragged verify CUDA graphs` (enhanced locally via `patches/0003-context-aware-diverse-router-autosps.patch`).
+

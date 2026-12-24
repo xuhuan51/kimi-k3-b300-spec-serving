@@ -57,7 +57,7 @@ case "${ARM}" in
       --enable-linear-replayssm-spec
     )
     ;;
-  dspark_compact_opt)
+  dspark_compact_opt|dspark_compact_ctx_sps)
     DRAFT_MOUNT="${DSPARK_DRAFT}"
     OVERLAY_DIR="${OPT_OVERLAY_DIR:-/data/lgl_dspark/opt_overlay_0524}"
     EXTRA_ENV+=(

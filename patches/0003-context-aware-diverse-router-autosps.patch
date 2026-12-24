@@ -1,0 +1,405 @@
+--- /data/lgl_dspark/pr56290_0524/srt/model_executor/runner/decode_cuda_graph_runner.py	2026-12-24 14:50:40.624810898 +0800
++++ /data/lgl_dspark/opt_overlay_0524/srt/model_executor/runner/decode_cuda_graph_runner.py	2026-12-24 22:34:53.934814786 +0800
+@@ -468,6 +468,7 @@
+         # Median replay latency (seconds) per captured ragged verify token tier,
+         # populated after graph capture exits to auto-build the DSpark SPS table.
+         self.ragged_tier_latencies_s: dict[int, float] = {}
++        self.ragged_kv_seconds_per_token: float = 0.0
+         self._pending_ragged_profile_tiers: dict[
+             int, tuple[int, ShapeKey, Optional[Callable[[], None]]]
+         ] = {}
+@@ -1619,10 +1620,20 @@
+         """
+         pending = sorted(self._pending_ragged_profile_tiers.items())
+         self._pending_ragged_profile_tiers.clear()
++        vocab_size = max(int(getattr(self.model_runner.model_config, "vocab_size", 32000)), 1024)
+         for num_tokens, (bs, shape_key, post_warmup_hook) in pending:
+             forward_batch, attn_backend, _ = self.capture_prepare(
+                 bs, num_tokens=num_tokens
+             )
++            # Populate deterministic diverse token IDs so MoE routers activate a
++            # realistic distribution of experts instead of collapsing all tokens
++            # onto the same top-k experts (which underestimates MoE HBM load ~2x).
++            if forward_batch.input_ids is not None and forward_batch.input_ids.numel() > 0:
++                diverse_ids = (
++                    (torch.arange(forward_batch.input_ids.numel(), device=forward_batch.input_ids.device, dtype=torch.int64) * 997 + 13)
++                    % vocab_size
++                ).to(forward_batch.input_ids.dtype)
++                forward_batch.input_ids.copy_(diverse_ids.view_as(forward_batch.input_ids))
+             with forward_context(
+                 ForwardContext(attn_backend=attn_backend),
+                 forward_batch=forward_batch,
+@@ -1637,6 +1648,57 @@
+                 )
+                 if median_s is not None:
+                     self.ragged_tier_latencies_s[int(num_tokens)] = median_s
++
++        # Context-aware KV probe: re-time the largest captured tier at a longer
++        # KV length (using valid zero-initialized page-0 slots in req_to_token)
++        # to auto-calibrate per-KV-token attention latency slope.
++        if pending and self.ragged_tier_latencies_s:
++            max_tokens, (max_bs, max_shape_key, max_post_hook) = pending[-1]
++            t_empty = self.ragged_tier_latencies_s.get(int(max_tokens))
++            req_to_token = getattr(
++                getattr(self.model_runner, "req_to_token_pool", None),
++                "req_to_token",
++                None,
++            )
++            max_ctx = int(getattr(self.model_runner.model_config, "context_len", 8192))
++            if t_empty is not None and req_to_token is not None and max_bs > 0:
++                kv_probe_len = min(4096, max_ctx // 2, int(req_to_token.shape[1]) - 16)
++                base_len = max(int(self.seq_len_fill_value), 1)
++                if kv_probe_len > base_len + 256:
++                    try:
++                        fb_kv, ab_kv, _ = self.capture_prepare(
++                            max_bs, num_tokens=max_tokens
++                        )
++                        if fb_kv.input_ids is not None and fb_kv.input_ids.numel() > 0:
++                            diverse_ids = (
++                                (torch.arange(fb_kv.input_ids.numel(), device=fb_kv.input_ids.device, dtype=torch.int64) * 997 + 13)
++                                % vocab_size
++                            ).to(fb_kv.input_ids.dtype)
++                            fb_kv.input_ids.copy_(diverse_ids.view_as(fb_kv.input_ids))
++                        fb_kv.seq_lens.fill_(kv_probe_len)
++                        if fb_kv.seq_lens_cpu is not None:
++                            fb_kv.seq_lens_cpu.fill_(kv_probe_len)
++                        fb_kv.seq_lens_sum = int(max_bs * kv_probe_len)
++                        with forward_context(
++                            ForwardContext(attn_backend=ab_kv),
++                            forward_batch=fb_kv,
++                        ):
++                            ab_kv.init_forward_metadata_out_graph(
++                                fb_kv, in_capture=True
++                            )
++                            t_long = self._time_captured_graph(
++                                shape_key=max_shape_key,
++                                forward_batch=fb_kv,
++                                post_warmup_hook=max_post_hook,
++                            )
++                        if t_long is not None and t_long > t_empty:
++                            delta_kv_tokens = float(max_bs * (kv_probe_len - base_len))
++                            self.ragged_kv_seconds_per_token = (t_long - t_empty) / delta_kv_tokens
++                    except Exception as exc:
++                        logger.warning(
++                            "Context-aware KV probe failed (falling back to 0 slope): %s",
++                            exc,
++                        )
+         self.buffers.reset_index_buffers()
+ 
+     def _profile_captured_dspark_draft_bs(self) -> None:
+--- /data/lgl_dspark/pr56290_0524/srt/speculative/dspark_components/dspark_sps.py	2026-12-24 14:49:47.798812787 +0800
++++ /data/lgl_dspark/opt_overlay_0524/srt/speculative/dspark_components/dspark_sps.py	2026-12-24 22:34:53.933814786 +0800
+@@ -65,6 +65,7 @@
+     alpha_seconds: list[float]
+     m_probes: list[int]
+     theta_seconds: list[float]
++    kv_seconds_per_token: float = 0.0
+ 
+     def __post_init__(self) -> None:
+         for name, probes, values in (
+@@ -85,9 +86,13 @@
+         if self.bias_seconds <= 0:
+             raise ValueError(f"bias_seconds must be > 0, got {self.bias_seconds}.")
+ 
+-    def step_time(self, *, num_reqs: int, budget: int) -> float:
++    def step_time(
++        self, *, num_reqs: int, budget: int, total_kv_tokens: int = 0
++    ) -> float:
++        kv_extra = max(0, int(total_kv_tokens)) * max(0.0, float(self.kv_seconds_per_token))
+         return (
+             self.bias_seconds
++            + kv_extra
+             + _interp_clamped(self.bs_probes, self.alpha_seconds, float(num_reqs))
+             + _interp_clamped(
+                 self.m_probes, self.theta_seconds, float(num_reqs + budget)
+@@ -260,6 +265,7 @@
+     *,
+     tier_latencies_s: dict[int, float],
+     draft_bs_latencies_s: dict[int, float],
++    kv_seconds_per_token: float = 0.0,
+ ) -> SpsAdditiveCostTable:
+     """Build an SpsAdditiveCostTable from captured target verify and draft graphs.
+ 
+@@ -284,4 +290,5 @@
+         alpha_seconds=alpha_seconds,
+         m_probes=m_probes,
+         theta_seconds=theta_seconds,
++        kv_seconds_per_token=max(0.0, float(kv_seconds_per_token)),
+     )
+--- /data/lgl_dspark/pr56290_0524/srt/speculative/dspark_components/dspark_planner.py	2026-12-24 14:49:47.797812787 +0800
++++ /data/lgl_dspark/opt_overlay_0524/srt/speculative/dspark_components/dspark_planner.py	2026-12-24 22:34:53.934814786 +0800
+@@ -321,8 +321,11 @@
+             self._maybe_gather_dp_verify_tier(batch=batch, local_tier_num_tokens=0)
+             return
+         resolved = future_map.resolve_confidence_cpu(batch)
++        total_kv_tokens = int(getattr(batch, "seq_lens_sum", 0) or 0)
+         draft_input.verify_token_budget = self._budget_from_resolved(
+-            resolved=resolved, req_pool_indices_cpu=batch.req_pool_indices_cpu
++            resolved=resolved,
++            req_pool_indices_cpu=batch.req_pool_indices_cpu,
++            total_kv_tokens=total_kv_tokens,
+         )
+         batch.spec_verify_tier_num_tokens = local_verify_tier_num_tokens(
+             bs=batch.batch_size(),
+@@ -365,10 +368,10 @@
+         prefix_lens: torch.Tensor,
+         req_pool_indices: torch.Tensor,
+     ) -> Optional[int]:
+-        del prefix_lens
+         if self._budget_planner is None:
+             return None
+         req_pool_indices_cpu = req_pool_indices.to("cpu").to(torch.int64)
++        total_kv_tokens = int(prefix_lens.sum().item()) if prefix_lens is not None else 0
+         generation = self.model_runner.req_to_token_pool.req_generation[
+             req_pool_indices_cpu
+         ].clone()
+@@ -377,7 +380,9 @@
+             generation=generation,
+         )
+         return self._budget_from_resolved(
+-            resolved=resolved, req_pool_indices_cpu=req_pool_indices_cpu
++            resolved=resolved,
++            req_pool_indices_cpu=req_pool_indices_cpu,
++            total_kv_tokens=total_kv_tokens,
+         )
+ 
+     def resolve_verify_token_budget(
+@@ -414,6 +419,7 @@
+         *,
+         resolved: Optional[ResolvedConfidence],
+         req_pool_indices_cpu: torch.Tensor,
++        total_kv_tokens: int = 0,
+     ) -> Optional[int]:
+         if resolved is None:
+             self._budget_planner.note_non_decode_step()
+@@ -427,6 +433,7 @@
+                 generation=resolved.generation,
+                 current_generation=current_generation,
+                 req_pool_indices_cpu=req_pool_indices_cpu,
++                total_kv_tokens=total_kv_tokens,
+             )
+         )
+ 
+@@ -948,6 +955,7 @@
+     history_survival_probs: torch.Tensor,
+     sps_table: Union[SpsCostTable, SpsAdditiveCostTable],
+     cfg: DSparkScheduleConfig,
++    total_kv_tokens: int = 0,
+ ) -> VerifyBudgetDecision:
+     num_requests = history_survival_probs.shape[0]
+     max_len = cfg.resolved_max_verify_len()
+@@ -965,6 +973,7 @@
+             table=sps_table,
+             num_requests=int(num_requests),
+             num_budgets=int(tau_star.numel()),
++            total_kv_tokens=total_kv_tokens,
+         )
+         theta = tau_star / step_time
+         idx = int(torch.argmax(theta))
+@@ -994,9 +1003,16 @@
+ 
+ 
+ def _additive_step_time_tensor(
+-    *, table: SpsAdditiveCostTable, num_requests: int, num_budgets: int
++    *,
++    table: SpsAdditiveCostTable,
++    num_requests: int,
++    num_budgets: int,
++    total_kv_tokens: int = 0,
+ ) -> torch.Tensor:
+-    floor = table.bias_seconds + _interp_clamped(
++    kv_extra = max(0, int(total_kv_tokens)) * max(
++        0.0, float(getattr(table, "kv_seconds_per_token", 0.0))
++    )
++    floor = table.bias_seconds + kv_extra + _interp_clamped(
+         table.bs_probes, table.alpha_seconds, float(num_requests)
+     )
+     m_probes = torch.tensor(table.m_probes, dtype=torch.float64)
+@@ -1042,6 +1058,7 @@
+         generation: torch.Tensor,
+         current_generation: torch.Tensor,
+         req_pool_indices_cpu: torch.Tensor,
++        total_kv_tokens: int = 0,
+     ) -> int:
+         lagged_confidence, lagged_generation = self._shift_to_lag(
+             confidence=confidence,
+@@ -1063,6 +1080,7 @@
+             history_survival_probs=survival,
+             sps_table=self.sps_table,
+             cfg=self.cfg,
++            total_kv_tokens=total_kv_tokens,
+         )
+         self.last_decision = decision
+         return decision.budget
+--- /data/lgl_dspark/pr56290_0524/srt/speculative/dspark_components/dspark_worker_v2.py	2026-12-24 14:49:47.798812787 +0800
++++ /data/lgl_dspark/opt_overlay_0524/srt/speculative/dspark_components/dspark_worker_v2.py	2026-12-24 22:34:53.934814786 +0800
+@@ -626,6 +626,87 @@
+             )
+             if commit is not None:
+                 commit.disarm()
++        self._maybe_install_auto_profiled_sps_table()
++
++    def _maybe_install_auto_profiled_sps_table(self) -> None:
++        if not self._verify_planner.needs_auto_sps_profile:
++            return
++        if self._simulate_acc_len > 0 and self._simulate_acc_len != 1.0:
++            return
++        tp_group = get_parallel().tp_group
++        local_tier_items: list[tuple[int, float]] = []
++        local_draft_items: list[tuple[int, float]] = []
++        local_kv_s_per_tok: float = 0.0
++        if tp_group.rank_in_group == 0:
++            target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
++            local_kv_s_per_tok = float(
++                getattr(target_runner, "ragged_kv_seconds_per_token", 0.0) or 0.0
++            )
++            tier_latencies = getattr(target_runner, "ragged_tier_latencies_s", None)
++            if tier_latencies:
++                local_tier_items = sorted(
++                    (int(tier), float(latency_s))
++                    for tier, latency_s in tier_latencies.items()
++                    if float(latency_s) > 0.0
++                )
++            draft_runner = getattr(
++                self.draft_model_runner, "decode_cuda_graph_runner", None
++            )
++            draft_latencies = getattr(
++                draft_runner, "dspark_draft_bs_latencies_s", None
++            )
++            if draft_latencies:
++                local_draft_items = sorted(
++                    (int(bs), float(latency_s))
++                    for bs, latency_s in draft_latencies.items()
++                    if float(latency_s) > 0.0
++                )
++        synced_tier_items, synced_draft_items, synced_kv_s_per_tok = tp_group.broadcast_object(
++            (local_tier_items, local_draft_items, local_kv_s_per_tok), src=0
++        )
++        if (
++            not synced_tier_items
++            or len(synced_tier_items) < 2
++            or not synced_draft_items
++        ):
++            if get_parallel().tp_rank == 0:
++                logger.warning(
++                    "DSpark SPS table is uninitialized (flat): auto-profiling "
++                    "requires at least 2 captured ragged verify tiers and 1 "
++                    "captured draft decode graph (found %d verify tiers, %d "
++                    "draft graphs), so the verify budget degenerates to "
++                    "verify-all. Pass a profiled --speculative-dspark-sps-table-path.",
++                    len(synced_tier_items or ()),
++                    len(synced_draft_items or ()),
++                )
++            return
++
++        synced_latencies = dict(synced_tier_items)
++        synced_draft_latencies = dict(synced_draft_items)
++        sps_table = build_additive_sps_table_from_graph_latencies(
++            tier_latencies_s=synced_latencies,
++            draft_bs_latencies_s=synced_draft_latencies,
++            kv_seconds_per_token=float(synced_kv_s_per_tok),
++        )
++        self._verify_planner.install_sps_table(sps_table)
++        if get_parallel().tp_rank == 0:
++            verify_summary = ", ".join(
++                f"{tier}->{latency_s * 1e3:.2f}ms"
++                for tier, latency_s in synced_tier_items
++            )
++            draft_summary = ", ".join(
++                f"bs{bs}->{latency_s * 1e3:.2f}ms"
++                for bs, latency_s in synced_draft_items
++            )
++            logger.info(
++                "DSpark auto-profiled additive SPS table installed from %d "
++                "verify tiers (%s), %d draft graphs (%s), kv_slope=%.2fns/tok.",
++                len(synced_tier_items),
++                verify_summary,
++                len(synced_draft_items),
++                draft_summary,
++                float(synced_kv_s_per_tok) * 1e9,
++            )
+ 
+     def _defer_context_kv_eligible(self, static_epilogue_supported: bool) -> bool:
+         """SGLANG_DSPARK_DEFER_CONTEXT_KV: only where nothing moves or reads draft KV
+@@ -795,81 +876,6 @@
+             return self._forward_decode(
+                 batch, on_publish, grammar_barrier, coordination_plan=plan
+             )
+-        self._maybe_install_auto_profiled_sps_table()
+-
+-    def _maybe_install_auto_profiled_sps_table(self) -> None:
+-        if not self._verify_planner.needs_auto_sps_profile:
+-            return
+-        if self._simulate_acc_len > 0 and self._simulate_acc_len != 1.0:
+-            return
+-        tp_group = get_parallel().tp_group
+-        local_tier_items: list[tuple[int, float]] = []
+-        local_draft_items: list[tuple[int, float]] = []
+-        if tp_group.rank_in_group == 0:
+-            target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
+-            tier_latencies = getattr(target_runner, "ragged_tier_latencies_s", None)
+-            if tier_latencies:
+-                local_tier_items = sorted(
+-                    (int(tier), float(latency_s))
+-                    for tier, latency_s in tier_latencies.items()
+-                    if float(latency_s) > 0.0
+-                )
+-            draft_runner = getattr(
+-                self.draft_model_runner, "decode_cuda_graph_runner", None
+-            )
+-            draft_latencies = getattr(
+-                draft_runner, "dspark_draft_bs_latencies_s", None
+-            )
+-            if draft_latencies:
+-                local_draft_items = sorted(
+-                    (int(bs), float(latency_s))
+-                    for bs, latency_s in draft_latencies.items()
+-                    if float(latency_s) > 0.0
+-                )
+-        synced_tier_items, synced_draft_items = tp_group.broadcast_object(
+-            (local_tier_items, local_draft_items), src=0
+-        )
+-        if (
+-            not synced_tier_items
+-            or len(synced_tier_items) < 2
+-            or not synced_draft_items
+-        ):
+-            if get_parallel().tp_rank == 0:
+-                logger.warning(
+-                    "DSpark SPS table is uninitialized (flat): auto-profiling "
+-                    "requires at least 2 captured ragged verify tiers and 1 "
+-                    "captured draft decode graph (found %d verify tiers, %d "
+-                    "draft graphs), so the verify budget degenerates to "
+-                    "verify-all. Pass a profiled --speculative-dspark-sps-table-path.",
+-                    len(synced_tier_items or ()),
+-                    len(synced_draft_items or ()),
+-                )
+-            return
+-
+-        synced_latencies = dict(synced_tier_items)
+-        synced_draft_latencies = dict(synced_draft_items)
+-        sps_table = build_additive_sps_table_from_graph_latencies(
+-            tier_latencies_s=synced_latencies,
+-            draft_bs_latencies_s=synced_draft_latencies,
+-        )
+-        self._verify_planner.install_sps_table(sps_table)
+-        if get_parallel().tp_rank == 0:
+-            verify_summary = ", ".join(
+-                f"{tier}->{latency_s * 1e3:.2f}ms"
+-                for tier, latency_s in synced_tier_items
+-            )
+-            draft_summary = ", ".join(
+-                f"bs{bs}->{latency_s * 1e3:.2f}ms"
+-                for bs, latency_s in synced_draft_items
+-            )
+-            logger.info(
+-                "DSpark auto-profiled additive SPS table installed from %d "
+-                "verify tiers (%s) and %d draft graphs (%s).",
+-                len(synced_tier_items),
+-                verify_summary,
+-                len(synced_draft_items),
+-                draft_summary,
+-            )
+ 
+         rank = get_parallel().attn_dp_rank
+         target_local_only = len(batch.global_num_tokens) == 1
