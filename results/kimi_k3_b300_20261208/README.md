@@ -1,5 +1,7 @@
 # Kimi-K3 / B300 高并发剖析与二次优化记录（2026-12-08）
 
+> **环境与后续复测说明：** 本轮全部实验与 Trace 采集时，8×B300 节点 **GPU 1 的 18 条 NVLink 处于 `inActive` 状态**（退回 PCIe/NCCL 且关闭 Custom AllReduce），且端到端增量中大部分来自 Mamba 状态池解锁（`39 → 72`），长上下文 `8K/512 · C64` 下 E2E P95 相对无投机仍有约 +49% 倒挂。目前节点已恢复全网格 **8×8 `NV18`**，仓库内的压测脚本与 NV18 通信预检套件已完成重构，下一轮将在健康 NV18 链路上重建基线并重点攻关长上下文尾延迟与动态降级策略。
+
 针对首轮（[2026-11-28](../kimi_k3_b300_20261128/README.md)）在 C32 观察到的排队积压、尾延迟未随 TPOT 同步下降以及高并发加速衰减问题，在同一台 8× NVIDIA B300 节点上完成 PyTorch Profiler 逐 Kernel 耗时拆解、8 卡 NCCL 微基准、KDA/Mamba 状态池并发解锁，以及 `Compact Verify + 本机 SPS 代价表 + SGLang Ragged Verify 零同步补丁` 的四臂对照验证。
 
 ## 1. 逐 Kernel 瓶颈实锤（PyTorch Profiler）
@@ -47,5 +49,6 @@
 
 ## 3. 关联上游 SGLang PR
 
-- **[sgl-project/sglang#56251](https://github.com/sgl-project/sglang/pull/56251)** — `[Perf] speculative: Avoid D2H sync in DSpark _run_ragged when backend skips CPU seq_lens`：修复 `TargetVerifyExecutor._run_ragged` 缺失 `_needs_verify_seq_lens_cpu()` 守卫而在 device-only ragged CUDA Graph 热路径每步触发 `layout.verify_lens.cpu().tolist()` 同步的问题。
-- **[sgl-project/sglang#56258](https://github.com/sgl-project/sglang/pull/56258)** — `[Fix] mem_cache: Count Mamba state cache reservation in the KV budget hint`：修复 `KVCacheConfigurator._profile_available_bytes` 在 Mamba / ReplaySSM 状态池超出静态预算时漏计 `mamba_reservation_gb` 导致给出自相矛盾 `--mem-fraction-static` 建议值的问题。
+- **[sgl-project/sglang#56251](https://github.com/sgl-project/sglang/pull/56251)** — `[Perf] speculative: Avoid D2H sync in DSpark _run_ragged when backend skips CPU seq_lens`：修复 `TargetVerifyExecutor._run_ragged` 缺失 `_needs_verify_seq_lens_cpu()` 守卫而在 device-only ragged CUDA Graph 热路径每步触发 `layout.verify_lens.cpu().tolist()` 同步的问题（当前暂关待重开）。
+- **[sgl-project/sglang#56258](https://github.com/sgl-project/sglang/pull/56258)** — `[Fix] mem_cache: Count Mamba state cache reservation in the KV budget hint`：修复 `KVCacheConfigurator._profile_available_bytes` 在 Mamba / ReplaySSM 状态池超出静态预算时漏计 `mamba_reservation_gb` 导致给出自相矛盾 `--mem-fraction-static` 建议值的问题（当前暂关待重开）。
+- **[sgl-project/sglang#56290](https://github.com/sgl-project/sglang/pull/56290)** — `[Feat] speculative: Auto-profile DSpark SPS cost table from captured ragged verify CUDA graphs`（Open）：在启动捕获 28 档 ragged target-verify CUDA Graph 后自动测量并广播构造 SPS 代价表（额外耗时 ~1.2 s），零配置保留离线手工表约 99% 吞吐。

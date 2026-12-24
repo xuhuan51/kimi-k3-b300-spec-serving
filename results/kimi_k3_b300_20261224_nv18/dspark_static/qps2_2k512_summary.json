@@ -1,0 +1,48 @@
+{
+  "tag": "qps2_2k512",
+  "arrival_mode": "poisson_open_loop",
+  "request_rate_qps": 2.0,
+  "concurrency": 128,
+  "prompt_mode": "exact_bpe",
+  "tokenizer_source": "/model",
+  "exact_bpe": true,
+  "num_requests": 64,
+  "ok_requests": 64,
+  "failed_requests": 0,
+  "error_breakdown": {},
+  "wall_s": 33.11,
+  "total_in_tokens": 131072,
+  "total_out_tokens": 32768,
+  "req_s": 1.933,
+  "out_tok_s": 989.68,
+  "total_tok_s": 4948.41,
+  "ttft_p50_s": 0.616,
+  "ttft_p90_s": 0.851,
+  "ttft_p95_s": 0.901,
+  "ttft_p99_s": 1.176,
+  "tpot_p50_ms": 16.94,
+  "tpot_p90_ms": 26.78,
+  "tpot_p95_ms": 33.51,
+  "tpot_p99_ms": 36.39,
+  "e2e_p50_s": 9.354,
+  "e2e_p90_s": 14.112,
+  "e2e_p95_s": 17.443,
+  "e2e_p99_s": 19.234,
+  "sla_goodput": {
+    "thresholds": {
+      "ttft_s": 5.0,
+      "tpot_ms": 35.0,
+      "e2e_s": null
+    },
+    "good_requests": 63,
+    "good_ratio": 0.9844,
+    "good_req_s": 1.9028,
+    "good_out_tok_s": 974.22
+  },
+  "spec_pooled": null,
+  "profile_triggered": {
+    "done": false,
+    "resp": null,
+    "gate": null
+  }
+}

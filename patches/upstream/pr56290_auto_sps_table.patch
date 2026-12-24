@@ -1,0 +1,898 @@
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index f041d252aca5..1d3c04dac43d 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -633,6 +633,10 @@ class Envs:
+     SGLANG_DSPARK_BLOCK_ACCEPT_ESTIMATE_PATH = EnvStr("")
+     SGLANG_DSPARK_BLOCK_ACCEPT_ONLINE_INTERVAL = EnvInt(0)
+     SGLANG_DSPARK_ENABLE_SPS_RECORD = EnvBool(False)
++    # Auto-profile the DSpark SPS cost table by replaying captured target-verify
++    # ragged CUDA graphs at startup when --speculative-dspark-sps-table-path is
++    # unset. Set to 0 to keep the uninitialized flat (verify-all) fallback.
++    SGLANG_DSPARK_AUTO_PROFILE_SPS_TABLE = EnvBool(True)
+     SGLANG_DSPARK_FP32_LM_HEAD = EnvBool(False)
+     # Argmax every draft row, sampling requests included, accepted as a one-hot
+     # draft: no step logits kept, lower acceptance at high temperatures.
+diff --git a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+index bb01c595d340..a51d95f2a179 100644
+--- a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+@@ -30,6 +30,7 @@
+ import functools
+ import inspect
+ import logging
++import statistics
+ from types import SimpleNamespace
+ from typing import TYPE_CHECKING, Callable, Optional, Union, cast
+ 
+@@ -130,7 +131,7 @@
+ from sglang.srt.model_executor.runner_utils.shared_read_event import make_external_event
+ from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import UOCRDecodeGraphIO
+ from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
+-from sglang.srt.utils import empty_context, get_available_gpu_memory
++from sglang.srt.utils import empty_context, get_available_gpu_memory, is_cuda_alike
+ from sglang.srt.utils.device_timer import device_timer_ctx
+ from sglang.srt.utils.foundry_adapter import get_foundry_adapter
+ 
+@@ -465,6 +466,17 @@ def __init__(
+         # Per-tier capture layouts; their verify_lens / qo_indptr tensors are
+         # baked into the captured graphs and refreshed in place each replay.
+         self._captured_ragged_layouts: dict[int, object] = {}
++        # Median replay latency (seconds) per captured ragged verify token tier,
++        # populated after graph capture exits to auto-build the DSpark SPS table.
++        self.ragged_tier_latencies_s: dict[int, float] = {}
++        self._pending_ragged_profile_tiers: dict[
++            int, tuple[int, ShapeKey, Optional[Callable[[], None]]]
++        ] = {}
++        # Median replay latency (seconds) per captured DSpark draft batch size.
++        self.dspark_draft_bs_latencies_s: dict[int, float] = {}
++        self._pending_dspark_draft_profile_bs: dict[
++            int, tuple[int, ShapeKey, Optional[Callable[[], None]]]
++        ] = {}
+         if self.ragged_verify_mode and (
+             self.enable_two_batch_overlap
+             or model_runner.lora_manager is not None
+@@ -1361,6 +1373,10 @@ def _capture(self) -> None:
+         if self.enable_profile_cuda_graph:
+             self.backend.finish_capture_profile(profile_options, prof)
+         self._profiler = None
++        if self._pending_ragged_profile_tiers:
++            self._profile_captured_ragged_tiers()
++        if self._pending_dspark_draft_profile_bs:
++            self._profile_captured_dspark_draft_bs()
+ 
+     def _capture_one_stream(self) -> None:
+         avail_mem = get_available_gpu_memory(
+@@ -1568,6 +1584,24 @@ def run_once():
+                     num_tokens=num_tokens,
+                     attention_variant=attention_variant,
+                 )
++                if self._should_profile_ragged_tier(
++                    num_tokens=num_tokens,
++                    variant_label=variant_label,
++                ):
++                    self._pending_ragged_profile_tiers[int(num_tokens)] = (
++                        bs,
++                        shape_key,
++                        post_warmup_hook,
++                    )
++                elif self._should_profile_dspark_draft_bs(
++                    bs=bs,
++                    variant_label=variant_label,
++                ):
++                    self._pending_dspark_draft_profile_bs[int(bs)] = (
++                        num_tokens,
++                        shape_key,
++                        post_warmup_hook,
++                    )
+ 
+     def _precapture_metadata_glue(
+         self,
+@@ -1625,6 +1659,129 @@ def _run_capture_tail_hooks(self, out, forward_batch, num_tokens: int) -> None:
+         for capture_hook in self.model_runner.capture_tail_hooks:
+             capture_hook(self, out, forward_batch, num_tokens)
+ 
++    def _should_profile_ragged_tier(
++        self,
++        *,
++        num_tokens: int,
++        variant_label: Optional[str],
++    ) -> bool:
++        return (
++            self.ragged_verify_mode
++            and self.model_runner.spec_algorithm.is_dspark()
++            and is_cuda_alike()
++            and envs.SGLANG_DSPARK_AUTO_PROFILE_SPS_TABLE.get()
++            and not get_spec().speculative_dspark_sps_table_path
++            and num_tokens not in self._pending_ragged_profile_tiers
++            and variant_label in (None, "nolora")
++        )
++
++    def _should_profile_dspark_draft_bs(
++        self,
++        *,
++        bs: int,
++        variant_label: Optional[str],
++    ) -> bool:
++        return (
++            not self.ragged_verify_mode
++            and self.model_runner.is_draft_worker
++            and self.model_runner.spec_algorithm.is_dspark()
++            and is_cuda_alike()
++            and envs.SGLANG_DSPARK_AUTO_PROFILE_SPS_TABLE.get()
++            and not get_spec().speculative_dspark_sps_table_path
++            and bs not in self._pending_dspark_draft_profile_bs
++            and variant_label in (None, "nolora")
++        )
++
++    def _profile_captured_ragged_tiers(self) -> None:
++        """Time captured ragged target-verify tiers after graph_capture() exits.
++
++        Running replays after ``graph_capture()`` ensures collective capture
++        contexts (such as CustomAllReduceV2 graph-input registration) have
++        finalized before any graph is replayed.
++        """
++        pending = sorted(self._pending_ragged_profile_tiers.items())
++        self._pending_ragged_profile_tiers.clear()
++        for num_tokens, (bs, shape_key, post_warmup_hook) in pending:
++            forward_batch, attn_backend, _ = self.capture_prepare(
++                bs, num_tokens=num_tokens
++            )
++            with forward_context(
++                ForwardContext(attn_backend=attn_backend),
++                forward_batch=forward_batch,
++            ):
++                attn_backend.init_forward_metadata_out_graph(
++                    forward_batch, in_capture=True
++                )
++                median_s = self._time_captured_graph(
++                    shape_key=shape_key,
++                    forward_batch=forward_batch,
++                    post_warmup_hook=post_warmup_hook,
++                )
++                if median_s is not None:
++                    self.ragged_tier_latencies_s[int(num_tokens)] = median_s
++        self.buffers.reset_index_buffers()
++
++    def _profile_captured_dspark_draft_bs(self) -> None:
++        """Time captured DSpark draft decode CUDA graphs after graph_capture() exits."""
++        pending = sorted(self._pending_dspark_draft_profile_bs.items())
++        self._pending_dspark_draft_profile_bs.clear()
++        for bs, (num_tokens, shape_key, post_warmup_hook) in pending:
++            forward_batch, attn_backend, _ = self.capture_prepare(
++                bs, num_tokens=num_tokens
++            )
++            with forward_context(
++                ForwardContext(attn_backend=attn_backend),
++                forward_batch=forward_batch,
++            ):
++                attn_backend.init_forward_metadata_out_graph(
++                    forward_batch, in_capture=True
++                )
++                median_s = self._time_captured_graph(
++                    shape_key=shape_key,
++                    forward_batch=forward_batch,
++                    post_warmup_hook=post_warmup_hook,
++                )
++                if median_s is not None:
++                    self.dspark_draft_bs_latencies_s[int(bs)] = median_s
++        self.buffers.reset_index_buffers()
++
++    def _time_captured_graph(
++        self,
++        *,
++        shape_key: ShapeKey,
++        forward_batch: ForwardBatch,
++        post_warmup_hook: Optional[Callable[[], None]],
++        warmup_iters: int = 1,
++        measure_iters: int = 5,
++    ) -> Optional[float]:
++        """Time a freshly captured CUDA graph and return median latency in seconds."""
++        torch.cuda.synchronize()
++        get_parallel().tp_group.barrier()
++        stream = torch.cuda.current_stream()
++        events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
++        with self.backend.replay_session():
++            for _ in range(warmup_iters):
++                self.backend.replay(shape_key, forward_batch)
++            for _ in range(measure_iters):
++                start_ev = torch.cuda.Event(enable_timing=True)
++                end_ev = torch.cuda.Event(enable_timing=True)
++                start_ev.record(stream)
++                self.backend.replay(shape_key, forward_batch)
++                end_ev.record(stream)
++                events.append((start_ev, end_ev))
++        if events:
++            events[-1][1].synchronize()
++        if post_warmup_hook is not None:
++            post_warmup_hook()
++        samples_s = [
++            start_ev.elapsed_time(end_ev) * 1e-3 for start_ev, end_ev in events
++        ]
++        if samples_s:
++            median_s = float(statistics.median(samples_s))
++            if median_s > 0.0:
++                return median_s
++        return None
++
+     def _set_dp_real_num_tokens(self, raw_num_token: int) -> None:
+         # An idle DP rank replays a fabricated batch whose count may not reach
+         # the slot, leaving the previous replay's value; the model masks DP pad
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_planner.py b/python/sglang/srt/speculative/dspark_components/dspark_planner.py
+index ee2fd6d68839..a2ecacc0a06c 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_planner.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_planner.py
+@@ -23,7 +23,13 @@
+ )
+ from sglang.srt.managers.schedule_batch import ScheduleBatch
+ from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
+-from sglang.srt.runtime_context import get_disagg, get_parallel, get_schedule, get_spec
++from sglang.srt.runtime_context import (
++    get_disagg,
++    get_exec,
++    get_parallel,
++    get_schedule,
++    get_spec,
++)
+ from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+ from sglang.srt.speculative.dspark_components.dspark_sps import (
+     SpsAdditiveCostTable,
+@@ -187,8 +193,18 @@ def __init__(
+                 and not envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
+             )
+             if tp_rank == 0:
+-                sps_table_source = (
+-                    get_spec().speculative_dspark_sps_table_path or "uninitialized"
++                auto_profile_pending = (
++                    self._ragged_verify_mode is RaggedVerifyMode.COMPACT
++                    and self._supports_auto_sps_profile()
++                    and is_uninitialized_sps_table(sps_table)
++                    and self._graph_tier_supports_auto_sps_profile()
++                    and envs.SGLANG_DSPARK_AUTO_PROFILE_SPS_TABLE.get()
++                    and not get_exec().graph.disable_cuda_graph
++                )
++                sps_table_source = get_spec().speculative_dspark_sps_table_path or (
++                    "auto-profile (pending)"
++                    if auto_profile_pending
++                    else "uninitialized"
+                 )
+                 logger.info(
+                     "DSpark ragged-verify scheduler enabled (mode=%s, lag=%d, "
+@@ -205,8 +221,10 @@ def __init__(
+                         )
+                     ),
+                 )
+-                if isinstance(sps_table, SpsCostTable) and is_uninitialized_sps_table(
+-                    sps_table
++                if (
++                    isinstance(sps_table, SpsCostTable)
++                    and is_uninitialized_sps_table(sps_table)
++                    and not auto_profile_pending
+                 ):
+                     logger.warning(
+                         "DSpark SPS table is uninitialized (flat): the verify "
+@@ -236,6 +254,41 @@ def is_verify_all(self) -> bool:
+             or self._budget_planner.forced_budget_frac is None
+         )
+ 
++    def _supports_auto_sps_profile(self) -> bool:
++        spec_algo = getattr(
++            getattr(self, "model_runner", None), "spec_algorithm", None
++        )
++        return spec_algo is None or spec_algo.is_dspark()
++
++    def _graph_tier_supports_auto_sps_profile(self) -> bool:
++        return self._dynamic_graph_tier or (
++            self._dp_tier_gather_enabled
++            and bool(getattr(self, "_align_verify_tokens_to_graph_tier", False))
++        )
++
++    @property
++    def needs_auto_sps_profile(self) -> bool:
++        return (
++            self._ragged_verify_mode is RaggedVerifyMode.COMPACT
++            and self._supports_auto_sps_profile()
++            and self._budget_planner is not None
++            and self._graph_tier_supports_auto_sps_profile()
++            and is_uninitialized_sps_table(self._budget_planner.sps_table)
++            and envs.SGLANG_DSPARK_AUTO_PROFILE_SPS_TABLE.get()
++        )
++
++    def install_sps_table(
++        self, sps_table: Union[SpsCostTable, SpsAdditiveCostTable]
++    ) -> None:
++        if self._budget_planner is None:
++            return
++        self._budget_planner.sps_table = sps_table
++        self._is_verify_all = (
++            self._ragged_verify_mode is RaggedVerifyMode.COMPACT
++            and is_uninitialized_sps_table(sps_table)
++        )
++        self._uniform_layout_cache.clear()
++
+     @property
+     def mode_value(self) -> str:
+         return self._ragged_verify_mode.value
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_sps.py b/python/sglang/srt/speculative/dspark_components/dspark_sps.py
+index bfefe12195b2..4ff1739694b3 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_sps.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_sps.py
+@@ -161,3 +161,127 @@ def is_uninitialized_sps_table(table: SpsCostTable | SpsAdditiveCostTable) -> bo
+     if isinstance(table, SpsAdditiveCostTable):
+         return False
+     return len(table.sample_batch_tokens) <= 1
++
++
++def build_sps_table_from_graph_latencies(
++    *,
++    tier_latencies_s: dict[int, float],
++    draft_latency_s: float = 0.0,
++    max_batch_tokens: Optional[int] = None,
++) -> SpsCostTable:
++    """Build an SpsCostTable from captured ragged-verify CUDA graph latencies.
++
++    Runtime graph dispatch rounds ``batch_tokens`` up to the smallest captured
++    tier ``>= batch_tokens``, whereas ``SpsCostTable.lookup`` uses floor lookup.
++    To align the two exactly, tier ``i``'s steps/sec is placed at left-edge
++    ``1`` (for ``i == 0``) or ``tiers[i - 1] + 1`` (for ``i >= 1``), so every
++    ``batch_tokens`` in ``(tiers[i - 1], tiers[i]]`` maps to tier ``i``'s cost.
++    A non-decreasing latency envelope is enforced across ascending tiers so
++    minor timing jitter never makes a larger tier appear faster than a smaller
++    one.
++    """
++    if not tier_latencies_s:
++        raise ValueError(
++            "build_sps_table_from_graph_latencies requires at least one tier."
++        )
++    if draft_latency_s < 0.0:
++        raise ValueError(f"draft_latency_s must be >= 0, got {draft_latency_s}.")
++
++    sorted_tiers = sorted(tier_latencies_s.items(), key=lambda item: item[0])
++    tiers: list[int] = []
++    latencies_s: list[float] = []
++    running_max_s = 0.0
++    for num_tokens, latency_s in sorted_tiers:
++        num_tokens = int(num_tokens)
++        latency_s = float(latency_s)
++        if num_tokens < 1:
++            raise ValueError(f"Tier num_tokens must be >= 1, got {num_tokens}.")
++        if latency_s <= 0.0:
++            raise ValueError(
++                f"Tier latency must be > 0, got {latency_s} for tier {num_tokens}."
++            )
++        running_max_s = max(running_max_s, latency_s)
++        tiers.append(num_tokens)
++        latencies_s.append(running_max_s + float(draft_latency_s))
++
++    probes: list[tuple[int, float]] = []
++    for idx, total_s in enumerate(latencies_s):
++        left_edge = 1 if idx == 0 else tiers[idx - 1] + 1
++        probes.append((left_edge, 1.0 / total_s))
++
++    resolved_max = max(
++        tiers[-1],
++        int(max_batch_tokens) if max_batch_tokens is not None else tiers[-1],
++    )
++    return profile_sps_table(probes=probes, max_batch_tokens=resolved_max)
++
++
++def _build_round_up_step_probes(
++    latencies_by_size: dict[int, float],
++    *,
++    size_name: str,
++) -> tuple[list[int], list[float]]:
++    """Build piecewise-constant (probes, values) for integer round-up dispatch."""
++    if not latencies_by_size:
++        raise ValueError(f"Expected at least one captured {size_name} latency.")
++    sorted_items = sorted(latencies_by_size.items(), key=lambda item: item[0])
++    sizes: list[int] = []
++    enveloped_s: list[float] = []
++    running_max_s = 0.0
++    for size, latency_s in sorted_items:
++        size = int(size)
++        latency_s = float(latency_s)
++        if size < 1:
++            raise ValueError(f"{size_name} must be >= 1, got {size}.")
++        if latency_s <= 0.0:
++            raise ValueError(
++                f"{size_name} latency must be > 0, got {latency_s} for {size}."
++            )
++        running_max_s = max(running_max_s, latency_s)
++        sizes.append(size)
++        enveloped_s.append(running_max_s)
++
++    probes: list[int] = []
++    values: list[float] = []
++    for idx, (size, lat_s) in enumerate(zip(sizes, enveloped_s)):
++        left_edge = 1 if idx == 0 else sizes[idx - 1] + 1
++        probes.append(left_edge)
++        values.append(lat_s)
++        if size > left_edge:
++            probes.append(size)
++            values.append(lat_s)
++    if len(probes) == 1:
++        probes.append(probes[0] + 1)
++        values.append(values[0])
++    return probes, values
++
++
++def build_additive_sps_table_from_graph_latencies(
++    *,
++    tier_latencies_s: dict[int, float],
++    draft_bs_latencies_s: dict[int, float],
++) -> SpsAdditiveCostTable:
++    """Build an SpsAdditiveCostTable from captured target verify and draft graphs.
++
++    Both target ragged-verify tiers (indexed by ``m = num_reqs + budget``) and
++    draft decode graphs (indexed by ``bs = num_reqs``) dispatch by rounding up
++    to the smallest captured size ``>=`` the runtime count. Encoding each tier's
++    ``[prev_size + 1, size]`` interval with identical endpoint values makes
++    piecewise-linear ``SpsAdditiveCostTable`` evaluation exact on every integer
++    request count and token budget while including additive draft latency.
++    """
++    m_probes, theta_seconds = _build_round_up_step_probes(
++        tier_latencies_s, size_name="tier num_tokens"
++    )
++    bs_probes, draft_seconds = _build_round_up_step_probes(
++        draft_bs_latencies_s, size_name="draft bs"
++    )
++    bias_seconds = draft_seconds[0]
++    alpha_seconds = [lat_s - bias_seconds for lat_s in draft_seconds]
++    return SpsAdditiveCostTable(
++        bias_seconds=bias_seconds,
++        bs_probes=bs_probes,
++        alpha_seconds=alpha_seconds,
++        m_probes=m_probes,
++        theta_seconds=theta_seconds,
++    )
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py b/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
+index a16b68f0377f..eaf2fc81a2b5 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
+@@ -76,6 +76,9 @@
+     dp_global_verify_tier_num_tokens,
+     idle_ragged_layout,
+ )
++from sglang.srt.speculative.dspark_components.dspark_sps import (
++    build_additive_sps_table_from_graph_latencies,
++)
+ from sglang.srt.speculative.dspark_components.dspark_verify import (
+     CommitInjectCtx,
+     DsparkVerifyEpilogue,
+@@ -793,6 +796,81 @@ def init_cuda_graphs(self):
+             self._draft_worker.init_cuda_graphs(
+                 capture_decode_cuda_graph=capture_decode_cuda_graph
+             )
++        self._maybe_install_auto_profiled_sps_table()
++
++    def _maybe_install_auto_profiled_sps_table(self) -> None:
++        if not self._verify_planner.needs_auto_sps_profile:
++            return
++        if self._simulate_acc_len > 0 and self._simulate_acc_len != 1.0:
++            return
++        tp_group = get_parallel().tp_group
++        local_tier_items: list[tuple[int, float]] = []
++        local_draft_items: list[tuple[int, float]] = []
++        if tp_group.rank_in_group == 0:
++            target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
++            tier_latencies = getattr(target_runner, "ragged_tier_latencies_s", None)
++            if tier_latencies:
++                local_tier_items = sorted(
++                    (int(tier), float(latency_s))
++                    for tier, latency_s in tier_latencies.items()
++                    if float(latency_s) > 0.0
++                )
++            draft_runner = getattr(
++                self.draft_model_runner, "decode_cuda_graph_runner", None
++            )
++            draft_latencies = getattr(
++                draft_runner, "dspark_draft_bs_latencies_s", None
++            )
++            if draft_latencies:
++                local_draft_items = sorted(
++                    (int(bs), float(latency_s))
++                    for bs, latency_s in draft_latencies.items()
++                    if float(latency_s) > 0.0
++                )
++        synced_tier_items, synced_draft_items = tp_group.broadcast_object(
++            (local_tier_items, local_draft_items), src=0
++        )
++        if (
++            not synced_tier_items
++            or len(synced_tier_items) < 2
++            or not synced_draft_items
++        ):
++            if get_parallel().tp_rank == 0:
++                logger.warning(
++                    "DSpark SPS table is uninitialized (flat): auto-profiling "
++                    "requires at least 2 captured ragged verify tiers and 1 "
++                    "captured draft decode graph (found %d verify tiers, %d "
++                    "draft graphs), so the verify budget degenerates to "
++                    "verify-all. Pass a profiled --speculative-dspark-sps-table-path.",
++                    len(synced_tier_items or ()),
++                    len(synced_draft_items or ()),
++                )
++            return
++
++        synced_latencies = dict(synced_tier_items)
++        synced_draft_latencies = dict(synced_draft_items)
++        sps_table = build_additive_sps_table_from_graph_latencies(
++            tier_latencies_s=synced_latencies,
++            draft_bs_latencies_s=synced_draft_latencies,
++        )
++        self._verify_planner.install_sps_table(sps_table)
++        if get_parallel().tp_rank == 0:
++            verify_summary = ", ".join(
++                f"{tier}->{latency_s * 1e3:.2f}ms"
++                for tier, latency_s in synced_tier_items
++            )
++            draft_summary = ", ".join(
++                f"bs{bs}->{latency_s * 1e3:.2f}ms"
++                for bs, latency_s in synced_draft_items
++            )
++            logger.info(
++                "DSpark auto-profiled additive SPS table installed from %d "
++                "verify tiers (%s) and %d draft graphs (%s).",
++                len(synced_tier_items),
++                verify_summary,
++                len(synced_draft_items),
++                draft_summary,
++            )
+ 
+     def _maybe_build_draft_sampler(self):
+         return maybe_build_draft_sampler(
+diff --git a/test/registered/spec/dspark/test_dspark_sps_table.py b/test/registered/spec/dspark/test_dspark_sps_table.py
+index 1a018bc02d69..b8fa950e0310 100644
+--- a/test/registered/spec/dspark/test_dspark_sps_table.py
++++ b/test/registered/spec/dspark/test_dspark_sps_table.py
+@@ -1,12 +1,28 @@
+ import tempfile
+ import unittest
+ from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import patch
+ 
++import torch
++
++from sglang.srt.speculative.dspark_components.dspark_planner import (
++    DSparkScheduleConfig,
++    DSparkVerifyPlanner,
++    HostConfidenceBudgetPlanner,
++    compute_verify_token_budget,
++)
+ from sglang.srt.speculative.dspark_components.dspark_sps import (
++    SpsAdditiveCostTable,
+     SpsCostTable,
++    build_additive_sps_table_from_graph_latencies,
++    build_sps_table_from_graph_latencies,
++    build_uninitialized_sps_table,
++    is_uninitialized_sps_table,
+     load_sps_table_from_path,
+     profile_sps_table,
+ )
++from sglang.srt.speculative.ragged_verify import RaggedVerifyMode, round_up_grid
+ from sglang.test.ci.ci_register import register_cpu_ci
+ from sglang.test.test_utils import CustomTestCase
+ 
+@@ -44,5 +60,321 @@ def test_profile_sorts_out_of_order_probes(self):
+         self.assertEqual(table.sample_steps_per_sec, [1000.0, 950.0, 500.0])
+ 
+ 
++class TestBuildSpsTableFromGraphLatencies(CustomTestCase):
++    def test_aligns_floor_lookup_to_round_up_graph_tiers(self):
++        tiers = [8, 16, 32, 64]
++        tier_latencies_s = {8: 0.010, 16: 0.012, 32: 0.018, 64: 0.030}
++        table = build_sps_table_from_graph_latencies(
++            tier_latencies_s=tier_latencies_s,
++            max_batch_tokens=128,
++        )
++        self.assertFalse(is_uninitialized_sps_table(table))
++        self.assertEqual(table.sample_batch_tokens, [1, 9, 17, 33])
++        self.assertEqual(table.max_batch_tokens, 128)
++        for num_tokens in range(1, 65):
++            expected_tier = round_up_grid(num_tokens, tiers)
++            self.assertAlmostEqual(
++                table.lookup(num_tokens),
++                1.0 / tier_latencies_s[expected_tier],
++                places=6,
++            )
++
++    def test_enforces_non_decreasing_latency_envelope_and_draft_offset(self):
++        table = build_sps_table_from_graph_latencies(
++            tier_latencies_s={8: 0.012, 16: 0.011, 32: 0.020},
++            draft_latency_s=0.002,
++        )
++        # Tier 16 is clamped to >= tier 8 (0.012s), plus 0.002s draft offset.
++        self.assertAlmostEqual(table.lookup(8), 1.0 / 0.014, places=6)
++        self.assertAlmostEqual(table.lookup(16), 1.0 / 0.014, places=6)
++        self.assertAlmostEqual(table.lookup(32), 1.0 / 0.022, places=6)
++
++    def test_auto_profiled_table_trims_low_confidence_tail_at_tier_boundary(self):
++        cfg = DSparkScheduleConfig(gamma=7)
++        # 8 requests * 8 tokens = 64 max tokens; only first 2 drafts have high
++        # survival probability, the rest decay sharply.
++        survival = torch.tensor(
++            [[0.95, 0.90, 0.20, 0.10, 0.05, 0.02, 0.01, 0.005]] * 8,
++            dtype=torch.float32,
++        )
++        flat_table = build_uninitialized_sps_table(max_batch_tokens=64)
++        flat_decision = compute_verify_token_budget(
++            history_survival_probs=survival,
++            sps_table=flat_table,
++            cfg=cfg,
++        )
++        auto_table = build_sps_table_from_graph_latencies(
++            tier_latencies_s={8: 0.010, 16: 0.011, 32: 0.015, 64: 0.032},
++        )
++        auto_decision = compute_verify_token_budget(
++            history_survival_probs=survival,
++            sps_table=auto_table,
++            cfg=cfg,
++        )
++        # Flat table verifies all drafts; auto-profiled table trims to a smaller
++        # CUDA graph tier (num_reqs + budget == 32).
++        self.assertGreater(flat_decision.budget, auto_decision.budget)
++        self.assertEqual(8 + auto_decision.budget, 32)
++
++    def test_validation_rejects_invalid_inputs(self):
++        with self.assertRaises(ValueError):
++            build_sps_table_from_graph_latencies(tier_latencies_s={})
++        with self.assertRaises(ValueError):
++            build_sps_table_from_graph_latencies(tier_latencies_s={0: 0.01})
++        with self.assertRaises(ValueError):
++            build_sps_table_from_graph_latencies(tier_latencies_s={8: 0.0})
++        with self.assertRaises(ValueError):
++            build_sps_table_from_graph_latencies(
++                tier_latencies_s={8: 0.01}, draft_latency_s=-0.001
++            )
++
++    def test_planner_install_sps_table_clears_verify_all_and_cache(self):
++        planner = object.__new__(DSparkVerifyPlanner)
++        planner._ragged_verify_mode = RaggedVerifyMode.COMPACT
++        planner._dynamic_graph_tier = True
++        planner._dp_tier_gather_enabled = False
++        planner._is_verify_all = True
++        planner._uniform_layout_cache = {(8, None): object()}
++        planner._budget_planner = HostConfidenceBudgetPlanner(
++            sps_table=build_uninitialized_sps_table(max_batch_tokens=64),
++            cfg=DSparkScheduleConfig(gamma=7),
++            model_runner=SimpleNamespace(),
++            relay_lag_steps=0,
++        )
++        self.assertTrue(planner.is_verify_all)
++        self.assertTrue(planner.needs_auto_sps_profile)
++
++        auto_table = build_sps_table_from_graph_latencies(
++            tier_latencies_s={8: 0.010, 32: 0.020, 64: 0.040},
++        )
++        planner.install_sps_table(auto_table)
++        self.assertFalse(planner.is_verify_all)
++        self.assertFalse(planner.needs_auto_sps_profile)
++        self.assertEqual(planner._uniform_layout_cache, {})
++        self.assertIs(planner._budget_planner.sps_table, auto_table)
++
++    def test_pinned_graph_tier_disables_auto_sps_profile(self):
++        planner = object.__new__(DSparkVerifyPlanner)
++        planner._ragged_verify_mode = RaggedVerifyMode.COMPACT
++        planner._dynamic_graph_tier = False
++        planner._dp_tier_gather_enabled = False
++        planner._is_verify_all = True
++        planner._budget_planner = HostConfidenceBudgetPlanner(
++            sps_table=build_uninitialized_sps_table(max_batch_tokens=64),
++            cfg=DSparkScheduleConfig(gamma=7),
++            model_runner=SimpleNamespace(),
++            relay_lag_steps=0,
++        )
++        self.assertTrue(planner.is_verify_all)
++        self.assertFalse(planner.needs_auto_sps_profile)
++
++    def test_dp_tier_gather_requires_graph_tier_alignment_for_auto_sps_profile(self):
++        planner = object.__new__(DSparkVerifyPlanner)
++        planner._ragged_verify_mode = RaggedVerifyMode.COMPACT
++        planner._dynamic_graph_tier = False
++        planner._dp_tier_gather_enabled = True
++        planner._align_verify_tokens_to_graph_tier = False
++        planner._is_verify_all = True
++        planner._budget_planner = HostConfidenceBudgetPlanner(
++            sps_table=build_uninitialized_sps_table(max_batch_tokens=64),
++            cfg=DSparkScheduleConfig(gamma=7),
++            model_runner=SimpleNamespace(),
++            relay_lag_steps=0,
++        )
++        self.assertFalse(planner.needs_auto_sps_profile)
++
++        planner._align_verify_tokens_to_graph_tier = True
++        self.assertTrue(planner.needs_auto_sps_profile)
++
++    def test_worker_broadcasts_tier_ids_and_timings_from_rank0(self):
++        from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
++            DSparkWorkerV2,
++        )
++
++        planner = object.__new__(DSparkVerifyPlanner)
++        planner._ragged_verify_mode = RaggedVerifyMode.COMPACT
++        planner._dynamic_graph_tier = True
++        planner._dp_tier_gather_enabled = False
++        planner._is_verify_all = True
++        planner._uniform_layout_cache = {}
++        planner._budget_planner = HostConfidenceBudgetPlanner(
++            sps_table=build_uninitialized_sps_table(max_batch_tokens=64),
++            cfg=DSparkScheduleConfig(gamma=7),
++            model_runner=SimpleNamespace(),
++            relay_lag_steps=0,
++        )
++
++        # Simulate a non-zero rank whose local runner dropped all tiers
++        # (e.g. zero-duration samples): it must still enter broadcast_object
++        # and install rank 0's (tier_id, latency_s) and draft (bs, latency_s) pairs.
++        rank0_payload = (
++            [(8, 0.010), (32, 0.020), (64, 0.040)],
++            [(1, 0.002), (4, 0.003)],
++        )
++        broadcast_calls = []
++
++        class _FakeTpGroup:
++            rank_in_group = 1
++            world_size = 2
++
++            def broadcast_object(self, obj, src=0):
++                broadcast_calls.append((obj, src))
++                return rank0_payload
++
++        worker = object.__new__(DSparkWorkerV2)
++        worker._verify_planner = planner
++        worker._simulate_acc_len = -1.0
++        worker.verify_num_draft_tokens = 8
++        worker._target_worker = SimpleNamespace(
++            model_runner=SimpleNamespace(
++                decode_cuda_graph_runner=SimpleNamespace(ragged_tier_latencies_s={})
++            )
++        )
++        worker.draft_model_runner = SimpleNamespace(
++            decode_cuda_graph_runner=SimpleNamespace(dspark_draft_bs_latencies_s={})
++        )
++
++        with patch(
++            "sglang.srt.speculative.dspark_components.dspark_worker_v2.get_parallel",
++            return_value=SimpleNamespace(tp_group=_FakeTpGroup(), tp_rank=1),
++        ):
++            worker._maybe_install_auto_profiled_sps_table()
++
++        self.assertEqual(broadcast_calls, [(([], []), 0)])
++        self.assertFalse(planner.is_verify_all)
++        self.assertIsInstance(planner._budget_planner.sps_table, SpsAdditiveCostTable)
++        self.assertAlmostEqual(
++            planner._budget_planner.sps_table.step_time(num_reqs=2, budget=30),
++            0.023,
++            places=6,
++        )
++
++    def test_additive_auto_profile_includes_draft_time_in_tier_choice(self):
++        cfg = DSparkScheduleConfig(gamma=7)
++        survival = torch.full((2, 7), 0.9, dtype=torch.float32)
++        target_only = build_sps_table_from_graph_latencies(
++            tier_latencies_s={8: 0.001, 16: 0.002},
++        )
++        with_draft = build_additive_sps_table_from_graph_latencies(
++            tier_latencies_s={8: 0.001, 16: 0.002},
++            draft_bs_latencies_s={1: 0.0002, 2: 0.00025},
++        )
++        target_only_decision = compute_verify_token_budget(
++            history_survival_probs=survival,
++            sps_table=target_only,
++            cfg=cfg,
++        )
++        with_draft_decision = compute_verify_token_budget(
++            history_survival_probs=survival,
++            sps_table=with_draft,
++            cfg=cfg,
++        )
++        # Without draft time, tier 8 beats tier 16 (7400 vs 7300 tok/s);
++        # with 0.25 ms draft time, verify-all tier 16 wins (~6489 vs 5920 tok/s).
++        self.assertEqual(2 + target_only_decision.budget, 8)
++        self.assertEqual(2 + with_draft_decision.budget, 16)
++
++    def test_missing_draft_timings_keeps_verify_all_fallback(self):
++        from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
++            DSparkWorkerV2,
++        )
++
++        planner = object.__new__(DSparkVerifyPlanner)
++        planner._ragged_verify_mode = RaggedVerifyMode.COMPACT
++        planner._dynamic_graph_tier = True
++        planner._dp_tier_gather_enabled = False
++        planner._is_verify_all = True
++        planner._uniform_layout_cache = {}
++        planner._budget_planner = HostConfidenceBudgetPlanner(
++            sps_table=build_uninitialized_sps_table(max_batch_tokens=64),
++            cfg=DSparkScheduleConfig(gamma=7),
++            model_runner=SimpleNamespace(),
++            relay_lag_steps=0,
++        )
++
++        class _FakeTpGroup:
++            rank_in_group = 0
++            world_size = 1
++
++            def broadcast_object(self, obj, src=0):
++                return obj
++
++        worker = object.__new__(DSparkWorkerV2)
++        worker._verify_planner = planner
++        worker._simulate_acc_len = -1.0
++        worker.verify_num_draft_tokens = 8
++        worker._target_worker = SimpleNamespace(
++            model_runner=SimpleNamespace(
++                decode_cuda_graph_runner=SimpleNamespace(
++                    ragged_tier_latencies_s={8: 0.010, 32: 0.020}
++                )
++            )
++        )
++        worker.draft_model_runner = SimpleNamespace(
++            decode_cuda_graph_runner=None
++        )
++
++        with patch(
++            "sglang.srt.speculative.dspark_components.dspark_worker_v2.get_parallel",
++            return_value=SimpleNamespace(tp_group=_FakeTpGroup(), tp_rank=0),
++        ):
++            worker._maybe_install_auto_profiled_sps_table()
++
++        self.assertTrue(planner.is_verify_all)
++
++
++    def test_non_dspark_algorithm_disables_auto_sps_profile(self):
++        from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
++            DecodeCudaGraphRunner,
++        )
++
++        planner = object.__new__(DSparkVerifyPlanner)
++        planner._ragged_verify_mode = RaggedVerifyMode.COMPACT
++        planner._dynamic_graph_tier = True
++        planner._dp_tier_gather_enabled = False
++        planner._is_verify_all = True
++        planner._budget_planner = HostConfidenceBudgetPlanner(
++            sps_table=build_uninitialized_sps_table(max_batch_tokens=64),
++            cfg=DSparkScheduleConfig(gamma=7),
++            model_runner=SimpleNamespace(),
++            relay_lag_steps=0,
++        )
++        planner.model_runner = SimpleNamespace(
++            spec_algorithm=SimpleNamespace(is_dspark=lambda: False)
++        )
++        self.assertFalse(planner.needs_auto_sps_profile)
++
++        planner.model_runner = SimpleNamespace(
++            spec_algorithm=SimpleNamespace(is_dspark=lambda: True)
++        )
++        self.assertTrue(planner.needs_auto_sps_profile)
++
++        runner = object.__new__(DecodeCudaGraphRunner)
++        runner.ragged_verify_mode = True
++        runner._pending_ragged_profile_tiers = {}
++        runner.model_runner = SimpleNamespace(
++            spec_algorithm=SimpleNamespace(is_dspark=lambda: False)
++        )
++        with (
++            patch(
++                "sglang.srt.model_executor.runner.decode_cuda_graph_runner.is_cuda_alike",
++                return_value=True,
++            ),
++            patch(
++                "sglang.srt.model_executor.runner.decode_cuda_graph_runner.get_spec",
++                return_value=SimpleNamespace(speculative_dspark_sps_table_path=None),
++            ),
++        ):
++            self.assertFalse(
++                runner._should_profile_ragged_tier(num_tokens=32, variant_label=None)
++            )
++            runner.model_runner = SimpleNamespace(
++                spec_algorithm=SimpleNamespace(is_dspark=lambda: True)
++            )
++            self.assertTrue(
++                runner._should_profile_ragged_tier(num_tokens=32, variant_label=None)
++            )
++
++
+ if __name__ == "__main__":
+     unittest.main()

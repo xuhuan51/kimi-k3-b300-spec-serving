@@ -29,6 +29,8 @@ A real-hardware evaluation and kernel-level optimization study of native DSpark 
   </tr>
 </table>
 
+> **Hardware Scope Note (Important):** Both the `2026-11-28` and `2026-12-08` archived runs were captured while **GPU 1 NVLink was `inActive`** (falling back to PCIe/NCCL with Custom AllReduce disabled), so the 65%–67% NCCL share and absolute throughput/TPOT reflect that degraded interconnect. The 8×B300 node has since recovered a **full 8×8 `NV18` mesh**, and the benchmark harness has been hardened with exact BPE prompt sizing, strict server `usage` validation, Prometheus decode-plateau profiler gating, open-loop Poisson QPS/SLA goodput, and an NV18 health preflight ([`run_profile_window.py`](benchmark/kimi_k3_b300/run_profile_window.py), [`preflight_nv18_health.sh`](benchmark/kimi_k3_b300/preflight_nv18_health.sh)). The next round will re-establish healthy NV18 baselines and evaluate auto-SPS ([#56290](https://github.com/sgl-project/sglang/pull/56290)), DFlash2, and long-context scaling.
+
 ## Benchmark
 
 ![Paired output throughput and median TPOT at C1, C16 and C32 on 8 B300 GPUs](assets/dspark-serving-overview.svg)
@@ -63,8 +65,9 @@ To resolve the C32 queueing pressure (waiting requests in 41/45 snapshots) and h
 | **`8K/512 · C64` Compact + SPS + sync-free patch** | **60** | **310.33 (+11.7%)** | **1,163.6** | **15.75 (−66.3%)** | **136.80 / 235.19** | 168.99 |
 
 **Upstream SGLang Pull Requests:**
-- **[sgl-project/sglang#56251](https://github.com/sgl-project/sglang/pull/56251)** — `[Perf] speculative: Avoid D2H sync in DSpark _run_ragged when backend skips CPU seq_lens`
-- **[sgl-project/sglang#56258](https://github.com/sgl-project/sglang/pull/56258)** — `[Fix] mem_cache: Count Mamba state cache reservation in the KV budget hint`
+- **[sgl-project/sglang#56251](https://github.com/sgl-project/sglang/pull/56251)** — `[Perf] speculative: Avoid D2H sync in DSpark _run_ragged when backend skips CPU seq_lens` (temporarily closed to cap active PRs)
+- **[sgl-project/sglang#56258](https://github.com/sgl-project/sglang/pull/56258)** — `[Fix] mem_cache: Count Mamba state cache reservation in the KV budget hint` (temporarily closed to cap active PRs)
+- **[sgl-project/sglang#56290](https://github.com/sgl-project/sglang/pull/56290)** — `[Feat] speculative: Auto-profile DSpark SPS cost table from captured ragged verify CUDA graphs` (Open; auto-profiles 28 verify graph tiers at startup, retaining ~99% of manual SPS throughput)
 
 [2026-12-08 optimization log](results/kimi_k3_b300_20261208/README.md) · [Structured summary JSON](results/kimi_k3_b300_20261208/summary.json) · [Patches & B300 SPS cost table](patches)
 

@@ -29,6 +29,8 @@
   </tr>
 </table>
 
+> **硬件口径说明（重要）：** `2026-11-28` 与 `2026-12-08` 两组归档结果均采集于 **GPU 1 NVLink 失效（`inActive`，回退 PCIe/NCCL 且关闭 Custom AllReduce）** 的通信降级环境，因此 `NCCL AllReduce` 占 65%–67% 与绝对吞吐/TPOT 数值仅反映该降级链路条件。当前 8×B300 节点已修复恢复 **全网格 8×8 `NV18`**，且压测工具已升级为精确 BPE 构造、严格服务端 `usage` 校验、稳态 Decode 平台期门控 Profiler 与开放式 QPS/SLA Goodput（见 [`benchmark/kimi_k3_b300/run_profile_window.py`](benchmark/kimi_k3_b300/run_profile_window.py) 与 [`preflight_nv18_health.sh`](benchmark/kimi_k3_b300/preflight_nv18_health.sh)），下一轮将基于满血 `NV18` 重建基线并推进自动 SPS（[#56290](https://github.com/sgl-project/sglang/pull/56290)）、`DFlash2` 对照与长上下文优化。
+
 ## 性能对照
 
 ![8×B300 上三种并发的整机输出吞吐与 TPOT P50 对照](assets/dspark-serving-overview.svg)
@@ -63,8 +65,9 @@
 | **`8K/512 · C64` Compact + SPS + 零同步补丁** | **60** | **310.33 (+11.7%)** | **1,163.6** | **15.75 (−66.3%)** | **136.80 / 235.19** | 168.99 |
 
 **上游贡献：**
-- **[sgl-project/sglang#56251](https://github.com/sgl-project/sglang/pull/56251)** — `[Perf] speculative: Avoid D2H sync in DSpark _run_ragged when backend skips CPU seq_lens`
-- **[sgl-project/sglang#56258](https://github.com/sgl-project/sglang/pull/56258)** — `[Fix] mem_cache: Count Mamba state cache reservation in the KV budget hint`
+- **[sgl-project/sglang#56251](https://github.com/sgl-project/sglang/pull/56251)** — `[Perf] speculative: Avoid D2H sync in DSpark _run_ragged when backend skips CPU seq_lens`（为控制活跃 PR 数暂关，待后续重开推进）
+- **[sgl-project/sglang#56258](https://github.com/sgl-project/sglang/pull/56258)** — `[Fix] mem_cache: Count Mamba state cache reservation in the KV budget hint`（为控制活跃 PR 数暂关，待后续重开推进）
+- **[sgl-project/sglang#56290](https://github.com/sgl-project/sglang/pull/56290)** — `[Feat] speculative: Auto-profile DSpark SPS cost table from captured ragged verify CUDA graphs`（Open，启动自动标定 28 档 Verify Graph，保留手工表 ~99% 吞吐）
 
 [完整二次优化记录与 Trace 拆解](results/kimi_k3_b300_20261208/README.md) · [结构化汇总 JSON](results/kimi_k3_b300_20261208/summary.json) · [补丁与 B300 SPS 代价表](patches)
 
