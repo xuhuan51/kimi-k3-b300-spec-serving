@@ -8,11 +8,13 @@
          self._pending_ragged_profile_tiers: dict[
              int, tuple[int, ShapeKey, Optional[Callable[[], None]]]
          ] = {}
-@@ -1619,10 +1620,20 @@
+@@ -1619,10 +1620,22 @@
          """
          pending = sorted(self._pending_ragged_profile_tiers.items())
          self._pending_ragged_profile_tiers.clear()
-+        vocab_size = max(int(getattr(self.model_runner.model_config, "vocab_size", 32000)), 1024)
++        vocab_size = max(
++            int(getattr(self.model_runner.model_config, "vocab_size", 32000)), 1024
++        )
          for num_tokens, (bs, shape_key, post_warmup_hook) in pending:
              forward_batch, attn_backend, _ = self.capture_prepare(
                  bs, num_tokens=num_tokens
@@ -29,14 +31,17 @@
              with forward_context(
                  ForwardContext(attn_backend=attn_backend),
                  forward_batch=forward_batch,
-@@ -1637,6 +1648,57 @@
+@@ -1637,6 +1650,101 @@
                  )
                  if median_s is not None:
                      self.ragged_tier_latencies_s[int(num_tokens)] = median_s
++            if forward_batch.input_ids is not None and forward_batch.input_ids.numel() > 0:
++                forward_batch.input_ids.zero_()
 +
 +        # Context-aware KV probe: re-time the largest captured tier at a longer
-+        # KV length (using valid zero-initialized page-0 slots in req_to_token)
-+        # to auto-calibrate per-KV-token attention latency slope.
++        # KV length using dispersed physical KV slots across the real KV pool
++        # (avoiding all-zero page-0 aliasing that stays resident in B300 L2 cache)
++        # to auto-calibrate per-KV-token HBM attention latency slope.
 +        if pending and self.ragged_tier_latencies_s:
 +            max_tokens, (max_bs, max_shape_key, max_post_hook) = pending[-1]
 +            t_empty = self.ragged_tier_latencies_s.get(int(max_tokens))
@@ -45,11 +50,22 @@
 +                "req_to_token",
 +                None,
 +            )
++            kv_pool = getattr(self.model_runner, "token_to_kv_pool", None)
++            kv_pool_size = int(getattr(kv_pool, "size", 0) or 0)
 +            max_ctx = int(getattr(self.model_runner.model_config, "context_len", 8192))
-+            if t_empty is not None and req_to_token is not None and max_bs > 0:
++            if (
++                t_empty is not None
++                and req_to_token is not None
++                and max_bs > 0
++                and kv_pool_size > 2
++            ):
 +                kv_probe_len = min(4096, max_ctx // 2, int(req_to_token.shape[1]) - 16)
 +                base_len = max(int(self.seq_len_fill_value), 1)
 +                if kv_probe_len > base_len + 256:
++                    fb_kv = None
++                    ab_kv = None
++                    probe_rows = None
++                    saved_req_to_token = None
 +                    try:
 +                        fb_kv, ab_kv, _ = self.capture_prepare(
 +                            max_bs, num_tokens=max_tokens
@@ -60,6 +76,22 @@
 +                                % vocab_size
 +                            ).to(fb_kv.input_ids.dtype)
 +                            fb_kv.input_ids.copy_(diverse_ids.view_as(fb_kv.input_ids))
++                        probe_rows = fb_kv.req_pool_indices[:max_bs].to(torch.long)
++                        saved_req_to_token = req_to_token[probe_rows, :kv_probe_len].clone()
++                        # Spread slots across [1, kv_pool_size) so each request
++                        # reads distinct HBM pages instead of hitting L2 on page 0.
++                        usable_slots = max(kv_pool_size - 1, 1)
++                        row_stride = max(kv_probe_len, usable_slots // max(max_bs, 1))
++                        pos_idx = torch.arange(
++                            kv_probe_len, device=req_to_token.device, dtype=torch.int64
++                        ).unsqueeze(0)
++                        row_idx = torch.arange(
++                            max_bs, device=req_to_token.device, dtype=torch.int64
++                        ).unsqueeze(1)
++                        dispersed_slots = (
++                            (row_idx * row_stride + pos_idx) % usable_slots + 1
++                        ).to(req_to_token.dtype)
++                        req_to_token[probe_rows, :kv_probe_len] = dispersed_slots
 +                        fb_kv.seq_lens.fill_(kv_probe_len)
 +                        if fb_kv.seq_lens_cpu is not None:
 +                            fb_kv.seq_lens_cpu.fill_(kv_probe_len)
@@ -84,6 +116,20 @@
 +                            "Context-aware KV probe failed (falling back to 0 slope): %s",
 +                            exc,
 +                        )
++                    finally:
++                        if saved_req_to_token is not None and probe_rows is not None:
++                            req_to_token[probe_rows, :kv_probe_len] = saved_req_to_token
++                        if fb_kv is not None:
++                            if fb_kv.input_ids is not None and fb_kv.input_ids.numel() > 0:
++                                fb_kv.input_ids.zero_()
++                            fb_kv.seq_lens.fill_(base_len)
++                            if fb_kv.seq_lens_cpu is not None:
++                                fb_kv.seq_lens_cpu.fill_(base_len)
++                            fb_kv.seq_lens_sum = int(max_bs * base_len)
++                            if ab_kv is not None:
++                                ab_kv.init_forward_metadata_out_graph(
++                                    fb_kv, in_capture=True
++                                )
          self.buffers.reset_index_buffers()
  
      def _profile_captured_dspark_draft_bs(self) -> None:
@@ -141,7 +187,7 @@
          )
          batch.spec_verify_tier_num_tokens = local_verify_tier_num_tokens(
              bs=batch.batch_size(),
-@@ -365,10 +368,10 @@
+@@ -365,10 +368,15 @@
          prefix_lens: torch.Tensor,
          req_pool_indices: torch.Tensor,
      ) -> Optional[int]:
@@ -149,11 +195,16 @@
          if self._budget_planner is None:
              return None
          req_pool_indices_cpu = req_pool_indices.to("cpu").to(torch.int64)
-+        total_kv_tokens = int(prefix_lens.sum().item()) if prefix_lens is not None else 0
++        # Avoid introducing a D2H sync if prefix_lens resides on CUDA.
++        total_kv_tokens = (
++            int(prefix_lens.sum().item())
++            if (prefix_lens is not None and prefix_lens.device.type == "cpu")
++            else 0
++        )
          generation = self.model_runner.req_to_token_pool.req_generation[
              req_pool_indices_cpu
          ].clone()
-@@ -377,7 +380,9 @@
+@@ -377,7 +385,9 @@
              generation=generation,
          )
          return self._budget_from_resolved(
@@ -164,7 +215,7 @@
          )
  
      def resolve_verify_token_budget(
-@@ -414,6 +419,7 @@
+@@ -414,6 +424,7 @@
          *,
          resolved: Optional[ResolvedConfidence],
          req_pool_indices_cpu: torch.Tensor,
@@ -172,7 +223,7 @@
      ) -> Optional[int]:
          if resolved is None:
              self._budget_planner.note_non_decode_step()
-@@ -427,6 +433,7 @@
+@@ -427,6 +438,7 @@
                  generation=resolved.generation,
                  current_generation=current_generation,
                  req_pool_indices_cpu=req_pool_indices_cpu,
@@ -180,7 +231,7 @@
              )
          )
  
-@@ -948,6 +955,7 @@
+@@ -948,6 +960,7 @@
      history_survival_probs: torch.Tensor,
      sps_table: Union[SpsCostTable, SpsAdditiveCostTable],
      cfg: DSparkScheduleConfig,
@@ -188,7 +239,7 @@
  ) -> VerifyBudgetDecision:
      num_requests = history_survival_probs.shape[0]
      max_len = cfg.resolved_max_verify_len()
-@@ -965,6 +973,7 @@
+@@ -965,6 +978,7 @@
              table=sps_table,
              num_requests=int(num_requests),
              num_budgets=int(tau_star.numel()),
@@ -196,7 +247,7 @@
          )
          theta = tau_star / step_time
          idx = int(torch.argmax(theta))
-@@ -994,9 +1003,16 @@
+@@ -994,9 +1008,16 @@
  
  
  def _additive_step_time_tensor(
@@ -215,7 +266,7 @@
          table.bs_probes, table.alpha_seconds, float(num_requests)
      )
      m_probes = torch.tensor(table.m_probes, dtype=torch.float64)
-@@ -1042,6 +1058,7 @@
+@@ -1042,6 +1063,7 @@
          generation: torch.Tensor,
          current_generation: torch.Tensor,
          req_pool_indices_cpu: torch.Tensor,
@@ -223,7 +274,7 @@
      ) -> int:
          lagged_confidence, lagged_generation = self._shift_to_lag(
              confidence=confidence,
-@@ -1063,6 +1080,7 @@
+@@ -1063,6 +1085,7 @@
              history_survival_probs=survival,
              sps_table=self.sps_table,
              cfg=self.cfg,

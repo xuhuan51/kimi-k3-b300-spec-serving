@@ -1,41 +1,63 @@
 #!/usr/bin/env bash
 # Stage 2 healthy NV18 benchmark runner:
-#   Arms: dflash2 | dspark_static_fp8 | dspark_compact_opt
+#   Arms: dflash2 | dspark_static_fp8 | dspark_compact_opt | dspark_compact_ctx_sps
+# Optional env:
+#   RUN_QPS_SWEEP=1    -> additionally sweep open-loop QPS=3.0, 4.0, 5.0 to find max SLA goodput
+#   REPEATS=3          -> repeat each clean case N times for mean +/- std
+#   RUN_PROFILE=0      -> skip dedicated profiling pass
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib_nv18_common.sh
+source "${SCRIPT_DIR}/lib_nv18_common.sh"
+
 ARM="${1:-dflash2}"
-IMAGE="${SGLANG_IMAGE:-1bdbafd6a674}"
+IMAGE="${SGLANG_IMAGE:-lmsysorg/sglang:v0.5.24-cu130}"
 TARGET_MODEL="${TARGET_MODEL:-/mnt/nvme/models/moonshotai/Kimi-K3}"
 DSPARK_DRAFT="${DSPARK_DRAFT:-/mnt/nvme/models/moonshotai/Kimi-K3-DSpark}"
 DFLASH2_DRAFT="${DFLASH2_DRAFT:-/mnt/nvme/models/moonshotai/kimi-k3_spc/kimi-k3-dflash2}"
 DATASET_DIR="${DATASET_DIR:-/mnt/nvme/datasets/ShareGPT_Vicuna_unfiltered}"
 DATASET_FILE="/datasets/ShareGPT_V3_unfiltered_cleaned_split.json"
-SCRIPTS_DIR="${SCRIPTS_DIR:-/data/lgl_dspark/scripts_v2}"
+SCRIPTS_DIR="${SCRIPTS_DIR:-${SCRIPT_DIR}}"
 RUN_DIR="${RUN_DIR:-/data/lgl_dspark/nv18_stage2/${ARM}}"
 PORT="${PORT:-30087}"
 CONTAINER_NAME="lgl-k3-nv18-${ARM}"
 
-mkdir -p "${RUN_DIR}/logs" "${RUN_DIR}/metrics" "${RUN_DIR}/profiles"
-
-BUSY="$(nvidia-smi --query-compute-apps=pid --format=csv,noheader | awk 'NF{c++} END{print c+0}')"
-if [[ "${BUSY}" != "0" ]]; then
-  echo "[ERROR] ${BUSY} active GPU compute process(es) detected. Aborting." >&2
-  exit 2
-fi
-
-docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
-
+CTX_LEN=32768
+DCP_SIZE=1
+MEM_FRAC="0.90"
 EXTRA_ENV=()
 EXTRA_MOUNTS=()
 EXTRA_ARGS=()
 DRAFT_MOUNT="${DSPARK_DRAFT}"
+
+mount_compact_overlay() {
+  local overlay_dir="$1"
+  if [[ ! -d "${overlay_dir}" ]]; then
+    echo "[ERROR] Overlay directory missing: ${overlay_dir}. Build it with build_overlay_from_patches.sh." >&2
+    exit 1
+  fi
+  EXTRA_ENV+=(
+    -e SGLANG_RAGGED_VERIFY_MODE=compact
+    -e SGLANG_DSPARK_AUTO_PROFILE_SPS_TABLE=1
+  )
+  EXTRA_MOUNTS+=(
+    -v "${overlay_dir}/srt/environ.py:/opt/k31-runtime/sglang/srt/environ.py:ro"
+    -v "${overlay_dir}/srt/model_executor/runner/decode_cuda_graph_runner.py:/opt/k31-runtime/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py:ro"
+    -v "${overlay_dir}/srt/speculative/dspark_components/dspark_planner.py:/opt/k31-runtime/sglang/srt/speculative/dspark_components/dspark_planner.py:ro"
+    -v "${overlay_dir}/srt/speculative/dspark_components/dspark_sps.py:/opt/k31-runtime/sglang/srt/speculative/dspark_components/dspark_sps.py:ro"
+    -v "${overlay_dir}/srt/speculative/dspark_components/dspark_verify.py:/opt/k31-runtime/sglang/srt/speculative/dspark_components/dspark_verify.py:ro"
+    -v "${overlay_dir}/srt/speculative/dspark_components/dspark_worker_v2.py:/opt/k31-runtime/sglang/srt/speculative/dspark_components/dspark_worker_v2.py:ro"
+    -v "${overlay_dir}/srt/layers/attention/linear/kda_backend.py:/opt/k31-runtime/sglang/srt/layers/attention/linear/kda_backend.py:ro"
+    -v "${overlay_dir}/kernels/ops/attention/kda_decode_mtp.py:/opt/k31-runtime/sglang/kernels/ops/attention/kda_decode_mtp.py:ro"
+  )
+}
 
 case "${ARM}" in
   dflash2)
     DRAFT_MOUNT="${DFLASH2_DRAFT}"
     EXTRA_ARGS+=(
       --kv-cache-dtype fp8_e4m3
-      --mem-fraction-static 0.90
       --max-mamba-cache-size 360
       --max-running-requests 90
       --speculative-algorithm DFLASH
@@ -48,7 +70,6 @@ case "${ARM}" in
     DRAFT_MOUNT="${DSPARK_DRAFT}"
     EXTRA_ARGS+=(
       --kv-cache-dtype fp8_e4m3
-      --mem-fraction-static 0.90
       --max-mamba-cache-size 360
       --max-running-requests 90
       --speculative-algorithm DSPARK
@@ -57,26 +78,25 @@ case "${ARM}" in
       --enable-linear-replayssm-spec
     )
     ;;
-  dspark_compact_opt|dspark_compact_ctx_sps)
+  dspark_compact_opt)
     DRAFT_MOUNT="${DSPARK_DRAFT}"
-    OVERLAY_DIR="${OPT_OVERLAY_DIR:-/data/lgl_dspark/opt_overlay_0524}"
-    EXTRA_ENV+=(
-      -e SGLANG_RAGGED_VERIFY_MODE=compact
-      -e SGLANG_DSPARK_AUTO_PROFILE_SPS_TABLE=1
-    )
-    EXTRA_MOUNTS+=(
-      -v "${OVERLAY_DIR}/srt/environ.py:/opt/k31-runtime/sglang/srt/environ.py:ro"
-      -v "${OVERLAY_DIR}/srt/model_executor/runner/decode_cuda_graph_runner.py:/opt/k31-runtime/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py:ro"
-      -v "${OVERLAY_DIR}/srt/speculative/dspark_components/dspark_planner.py:/opt/k31-runtime/sglang/srt/speculative/dspark_components/dspark_planner.py:ro"
-      -v "${OVERLAY_DIR}/srt/speculative/dspark_components/dspark_sps.py:/opt/k31-runtime/sglang/srt/speculative/dspark_components/dspark_sps.py:ro"
-      -v "${OVERLAY_DIR}/srt/speculative/dspark_components/dspark_verify.py:/opt/k31-runtime/sglang/srt/speculative/dspark_components/dspark_verify.py:ro"
-      -v "${OVERLAY_DIR}/srt/speculative/dspark_components/dspark_worker_v2.py:/opt/k31-runtime/sglang/srt/speculative/dspark_components/dspark_worker_v2.py:ro"
-      -v "${OVERLAY_DIR}/srt/layers/attention/linear/kda_backend.py:/opt/k31-runtime/sglang/srt/layers/attention/linear/kda_backend.py:ro"
-      -v "${OVERLAY_DIR}/kernels/ops/attention/kda_decode_mtp.py:/opt/k31-runtime/sglang/kernels/ops/attention/kda_decode_mtp.py:ro"
-    )
+    mount_compact_overlay "${OPT_OVERLAY_V2_DIR:-/data/lgl_dspark/overlays/compact_opt}"
     EXTRA_ARGS+=(
       --kv-cache-dtype fp8_e4m3
-      --mem-fraction-static 0.90
+      --max-mamba-cache-size 360
+      --max-running-requests 90
+      --speculative-algorithm DSPARK
+      --speculative-draft-model-path /draft
+      --speculative-dspark-block-size 7
+      --speculative-dspark-align-verify-tokens-to-graph-tier
+      --enable-linear-replayssm-spec
+    )
+    ;;
+  dspark_compact_ctx_sps)
+    DRAFT_MOUNT="${DSPARK_DRAFT}"
+    mount_compact_overlay "${OPT_OVERLAY_V3_DIR:-/data/lgl_dspark/overlays/compact_ctx_sps}"
+    EXTRA_ARGS+=(
+      --kv-cache-dtype fp8_e4m3
       --max-mamba-cache-size 360
       --max-running-requests 90
       --speculative-algorithm DSPARK
@@ -87,127 +107,46 @@ case "${ARM}" in
     )
     ;;
   *)
-    echo "Unknown ARM=${ARM}. Expected: dflash2 | dspark_static_fp8 | dspark_compact_opt" >&2
+    echo "Unknown ARM=${ARM}. Expected: dflash2 | dspark_static_fp8 | dspark_compact_opt | dspark_compact_ctx_sps" >&2
     exit 1
     ;;
 esac
 
-cleanup() {
-  echo "[$(date '+%F %T')] Cleaning up container ${CONTAINER_NAME}..."
-  docker logs "${CONTAINER_NAME}" > "${RUN_DIR}/server.log" 2>&1 || true
-  docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
-
-echo "[$(date '+%F %T')] Launching ${CONTAINER_NAME} (image=${IMAGE}, draft=${DRAFT_MOUNT})..."
-docker run -d \
-  --name "${CONTAINER_NAME}" \
-  --gpus all \
-  --network host \
-  --ipc host \
-  --cap-add SYS_NICE \
-  --ulimit memlock=-1 \
-  --ulimit stack=67108864 \
-  -e PYTHONUNBUFFERED=1 \
-  -e HF_HUB_OFFLINE=1 \
-  -e SGLANG_SIMULATE_ACC_LEN=-1 \
-  -e NCCL_DEBUG=WARN \
-  -e SGLANG_TORCH_PROFILER_DIR=/run/profiles \
-  "${EXTRA_ENV[@]}" \
-  -v "${TARGET_MODEL}:/model:ro" \
-  -v "${DRAFT_MOUNT}:/draft:ro" \
-  -v "${DATASET_DIR}:/datasets:ro" \
-  -v "${SCRIPTS_DIR}:/scripts:ro" \
-  -v "${RUN_DIR}:/run" \
-  -v "/root/.cache/sglang/flashinfer/autotune:/root/.cache/sglang/flashinfer/autotune" \
-  "${EXTRA_MOUNTS[@]}" \
-  --entrypoint python3 \
-  "${IMAGE}" \
-  -m sglang.launch_server \
-    --model-path /model \
-    --trust-remote-code \
-    --tp-size 8 \
-    --dcp-size 1 \
-    --context-length 32768 \
-    --enable-metrics \
-    --host 127.0.0.1 \
-    --port "${PORT}" \
-    "${EXTRA_ARGS[@]}"
-
-READY=0
-for i in $(seq 1 240); do
-  if curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
-    READY=1
-    echo "[$(date '+%F %T')] ${CONTAINER_NAME} READY after $((i * 10))s!"
-    curl -fsS --max-time 5 "http://127.0.0.1:${PORT}/get_server_info" > "${RUN_DIR}/server_info.json" 2>/dev/null || true
-    docker logs "${CONTAINER_NAME}" 2>&1 | grep -iE "auto-profiled|sps_table|ragged-verify|mamba cache|kv cache|max_running|dflash|dspark|cuda graph|ready to roll" | tail -n 35
-    break
-  fi
-  if ! docker ps --filter "name=^/${CONTAINER_NAME}$" --format '{{.Names}}' | grep -q "^${CONTAINER_NAME}$"; then
-    echo "[$(date '+%F %T')] CONTAINER EXITED EARLY!" >&2
-    docker logs --tail 80 "${CONTAINER_NAME}" 2>&1 >&2
-    exit 1
-  fi
-  if (( i % 3 == 0 )); then
-    MEM0="$(nvidia-smi -i 0 --query-gpu=memory.used --format=csv,noheader 2>/dev/null || true)"
-    echo "[$(date '+%F %T')] Waiting for ${CONTAINER_NAME} ($((i * 10))s, GPU0=${MEM0})..."
-  fi
-  sleep 10
-done
-
-if [[ "${READY}" != "1" ]]; then
-  echo "[$(date '+%F %T')] TIMEOUT waiting for ${CONTAINER_NAME}!" >&2
-  docker logs --tail 80 "${CONTAINER_NAME}" 2>&1 >&2
-  exit 1
-fi
-
-run_case() {
-  local CASE_TAG="$1"
-  shift
-  echo "=== [${ARM}] STARTING ${CASE_TAG} ==="
-  bash "${SCRIPTS_DIR}/monitor_daemon.sh" "${CASE_TAG}" "${PORT}" "${RUN_DIR}/metrics/${CASE_TAG}" 1 &
-  local MON_PID=$!
-  docker exec "${CONTAINER_NAME}" python3 /scripts/run_profile_window.py \
-    --tag "${CASE_TAG}" \
-    --port "${PORT}" \
-    --model /model \
-    --tokenizer /model \
-    --dataset "${DATASET_FILE}" \
-    --prompt-mode exact_bpe \
-    --out-dir /run/logs \
-    --profile-output-dir "/run/profiles/${CASE_TAG}" \
-    --no-monitor \
-    "$@"
-  kill "${MON_PID}" 2>/dev/null || true
-  wait "${MON_PID}" 2>/dev/null || true
-}
+nv18_launch_and_wait "${DRAFT_MOUNT}"
 
 # Warmup
-run_case "warmup_c4" --concurrency 4 --num-requests 8 --input-tokens 512 --output-tokens 64
+nv18_run_clean_case "warmup_c4" --concurrency 4 --num-requests 8 --input-tokens 512 --output-tokens 64
 
-# 1. 8K/1K C1
-run_case "c1_8k1k" --concurrency 1 --num-requests 8 --input-tokens 8192 --output-tokens 1024 \
+# Clean end-to-end suite (no Profiler attached)
+nv18_run_clean_case "c1_8k1k" --concurrency 1 --num-requests 8 --input-tokens 8192 --output-tokens 1024 \
   --sla-ttft-s 2.0 --sla-tpot-ms 15.0
 
-# 2. 8K/1K C16
-run_case "c16_8k1k" --concurrency 16 --num-requests 32 --input-tokens 8192 --output-tokens 1024 \
+nv18_run_clean_case "c16_8k1k" --concurrency 16 --num-requests 32 --input-tokens 8192 --output-tokens 1024 \
   --sla-ttft-s 8.0 --sla-tpot-ms 25.0
 
-# 3. 8K/1K C64 + decode-plateau 8-rank Profiler capture
-run_case "c64_8k1k" --concurrency 64 --num-requests 128 --input-tokens 8192 --output-tokens 1024 \
-  --sla-ttft-s 25.0 --sla-tpot-ms 60.0 --sla-e2e-s 120.0 \
-  --profile --profile-trigger-mode plateau --profile-min-running 40 --profile-plateau-hits 3 --profile-min-elapsed-s 10.0 --profile-timeout-s 240.0 --profile-steps 10
+nv18_run_clean_case "c64_8k1k" --concurrency 64 --num-requests 128 --input-tokens 8192 --output-tokens 1024 \
+  --sla-ttft-s 25.0 --sla-tpot-ms 60.0 --sla-e2e-s 120.0
 
-# 4. 2K/512 C128
-run_case "c128_2k512" --concurrency 128 --num-requests 128 --input-tokens 2048 --output-tokens 512 \
+nv18_run_clean_case "c128_2k512" --concurrency 128 --num-requests 128 --input-tokens 2048 --output-tokens 512 \
   --sla-ttft-s 15.0 --sla-tpot-ms 50.0
 
-# 5. Open-loop Poisson QPS=2.0 (2K/512)
-run_case "qps2_2k512" --concurrency 128 --request-rate 2.0 --num-requests 64 --input-tokens 2048 --output-tokens 512 \
+nv18_run_clean_case "qps2_2k512" --concurrency 128 --request-rate 2.0 --num-requests 64 --input-tokens 2048 --output-tokens 512 \
   --sla-ttft-s 5.0 --sla-tpot-ms 35.0
 
-# 6. Long-context 16K/1K C32
-run_case "c32_16k1k" --concurrency 32 --num-requests 32 --input-tokens 16384 --output-tokens 1024 \
+if [[ "${RUN_QPS_SWEEP:-0}" == "1" ]]; then
+  for qps in 3.0 4.0 5.0; do
+    qtag="qps${qps%.0}_2k512"
+    nv18_run_clean_case "${qtag}" --concurrency 128 --request-rate "${qps}" --num-requests 128 \
+      --input-tokens 2048 --output-tokens 512 --sla-ttft-s 5.0 --sla-tpot-ms 35.0
+  done
+fi
+
+nv18_run_clean_case "c32_16k1k" --concurrency 32 --num-requests 32 --input-tokens 16384 --output-tokens 1024 \
   --sla-ttft-s 20.0 --sla-tpot-ms 45.0
+
+# Dedicated 8-rank decode-plateau Profiler capture (isolated from clean metrics)
+nv18_run_profile_case "profile_c64_8k1k" --concurrency 64 --num-requests 128 --input-tokens 8192 --output-tokens 1024 \
+  --profile-trigger-mode plateau --profile-min-running 40 --profile-plateau-hits 3 \
+  --profile-min-elapsed-s 10.0 --profile-timeout-s 240.0 --profile-steps 10
 
 echo "=== [${ARM}] ALL CASES COMPLETED ==="

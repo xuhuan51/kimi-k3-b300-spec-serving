@@ -12,6 +12,8 @@ from pathlib import Path
 from aiohttp import web
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import analyze_trace as at  # noqa: E402
+import build_nv18_report_tables as brt  # noqa: E402
 import run_profile_window as rpw  # noqa: E402
 
 
@@ -258,10 +260,124 @@ class TestRunProfileWindow(unittest.TestCase):
                     self.assertEqual(summary_p["arrival_mode"], "poisson_open_loop")
                     self.assertEqual(summary_p["request_rate_qps"], 20.0)
                     self.assertEqual(summary_p["ok_requests"], 4)
+                    self.assertTrue(summary_p["benchmark_clean"])
+                    self.assertFalse(summary["benchmark_clean"])
+
+                    # Correctness gate: save baseline outputs and compare a second run against it
+                    args_base = rpw.build_arg_parser().parse_args(
+                        [
+                            "--tag",
+                            "corr_base",
+                            "--port",
+                            str(port),
+                            "--model",
+                            "mock-model",
+                            "--allow-char-fallback",
+                            "--dataset",
+                            str(ds),
+                            "--concurrency",
+                            "2",
+                            "--num-requests",
+                            "2",
+                            "--input-tokens",
+                            "32",
+                            "--output-tokens",
+                            "12",
+                            "--save-outputs",
+                            "--out-dir",
+                            str(out_dir),
+                            "--no-monitor",
+                        ]
+                    )
+                    base_sum = await rpw.run_load(args_base)
+                    self.assertEqual(base_sum["ok_requests"], 2)
+                    self.assertTrue((out_dir / "corr_base_outputs.jsonl").is_file())
+
+                    args_cmp = rpw.build_arg_parser().parse_args(
+                        [
+                            "--tag",
+                            "corr_cmp",
+                            "--port",
+                            str(port),
+                            "--model",
+                            "mock-model",
+                            "--allow-char-fallback",
+                            "--dataset",
+                            str(ds),
+                            "--concurrency",
+                            "2",
+                            "--num-requests",
+                            "2",
+                            "--input-tokens",
+                            "32",
+                            "--output-tokens",
+                            "12",
+                            "--compare-outputs",
+                            str(out_dir / "corr_base_outputs.jsonl"),
+                            "--out-dir",
+                            str(out_dir),
+                            "--no-monitor",
+                        ]
+                    )
+                    cmp_sum = await rpw.run_load(args_cmp)
+                    self.assertEqual(cmp_sum["correctness_check"]["checked_requests"], 2)
+                    self.assertEqual(cmp_sum["correctness_check"]["exact_match_ratio"], 1.0)
             finally:
                 await runner.cleanup()
 
         asyncio.run(_run())
+
+    def test_analyze_trace_b300_kernel_classification(self):
+        cases = {
+            "kernel_cutlass_kda_decode_mtp_kernel": "KDA_LinearAttn_ReplaySSM",
+            "fused_sigmoid_gating_delta_rule_update_kernel": "KDA_LinearAttn_ReplaySSM",
+            "cutedsl_mla_decode_sm100": "Target_MLA_Attn",
+            "flashinfer_batch_decode_mla_fp8": "Target_MLA_Attn",
+            "trtllm_mha_decode_kernel": "Target_MLA_Attn",
+            "flashinfer_mxfp4_moe_gemm_sm100": "MoE_GEMM_MXFP4",
+            "deep_gemm::sm100_fp8_fp4_mega_moe_impl": "MoE_GEMM_MXFP4",
+            "twoshotAllreduceKernel": "NCCL_Comm",
+            "all_reduce_pull_res_rmsnorm": "NCCL_Comm",
+            "ncclDevKernel_ReduceScatter_SUM_bf16": "NCCL_Comm",
+            "_fwd_kernel": "DSpark_Draft_Verify_Sample",
+            "dspark_verify_accept_kernel": "DSpark_Draft_Verify_Sample",
+            "layer_norm_gated_fwd": "Norm_Quant_Elementwise",
+        }
+        for kernel_name, expected in cases.items():
+            self.assertEqual(
+                at.classify(kernel_name),
+                expected,
+                msg=f"Misclassified {kernel_name}",
+            )
+
+    def test_prometheus_spec_pooled_fallback_and_report_builder(self):
+        # Verify Prometheus gauge + counter parsing and report table consistency
+        prom_before = (
+            'sglang:spec_num_accepted_tokens_total{tp_rank="0"} 100\n'
+            'sglang:spec_num_draft_tokens_total{tp_rank="0"} 200\n'
+            'sglang:spec_verify_ct_total{tp_rank="0"} 40\n'
+            'sglang:spec_accept_length{tp_rank="0"} 3.5\n'
+        )
+        prom_after = (
+            'sglang:spec_num_accepted_tokens_total{tp_rank="0"} 240\n'
+            'sglang:spec_num_draft_tokens_total{tp_rank="0"} 480\n'
+            'sglang:spec_verify_ct_total{tp_rank="0"} 80\n'
+            'sglang:spec_accept_length{tp_rank="0"} 4.5\n'
+        )
+        g0 = rpw.parse_prometheus_gauges(prom_before)
+        g1 = rpw.parse_prometheus_gauges(prom_after)
+        self.assertEqual(g1["spec_accepted_total"] - g0["spec_accepted_total"], 140.0)
+        self.assertEqual(g1["spec_draft_total"] - g0["spec_draft_total"], 280.0)
+        self.assertEqual(g1["spec_verify_ct_total"] - g0["spec_verify_ct_total"], 40.0)
+
+        nv18_dir = Path(__file__).resolve().parents[2] / "results" / "kimi_k3_b300_20261224_nv18"
+        if nv18_dir.is_dir():
+            data = brt.load_arm_summaries(nv18_dir)
+            payload = brt.build_summary_payload(data)
+            self.assertEqual(payload["totals"]["arms"], 10)
+            self.assertEqual(payload["totals"]["failed_requests"], 0)
+            self.assertAlmostEqual(payload["arms"]["dspark_static_bf16"]["c1_8k1k"]["out_tok_s"], 276.0, places=1)
+            self.assertAlmostEqual(payload["arms"]["nospec"]["c64_8k1k"]["tpot_p50_ms"], 43.49, places=2)
 
     def test_real_kimi_k3_tokenizer_if_present(self):
         model_dir = Path("/model")

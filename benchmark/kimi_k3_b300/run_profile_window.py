@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import math
 import os
 import random
 import re
+import statistics
 import subprocess
+import sys
 import time
 import urllib.request
 from pathlib import Path
@@ -36,7 +39,7 @@ def http_get_text(url: str, timeout: float = 5.0) -> str:
 
 
 def parse_prometheus_gauges(prom_text: str) -> dict[str, float]:
-    """Extract key SGLang scheduler gauges from Prometheus text exposition."""
+    """Extract key SGLang scheduler gauges and speculative counters from Prometheus text exposition."""
     wanted = {
         "sglang:num_running_reqs": "running",
         "sglang:num_queue_reqs": "waiting",
@@ -44,6 +47,9 @@ def parse_prometheus_gauges(prom_text: str) -> dict[str, float]:
         "sglang:gen_throughput": "gen_tok_s",
         "sglang:spec_accept_length": "accept_len",
         "sglang:spec_accept_rate": "spec_acc_rate",
+        "sglang:spec_num_accepted_tokens_total": "spec_accepted_total",
+        "sglang:spec_num_draft_tokens_total": "spec_draft_total",
+        "sglang:spec_verify_ct_total": "spec_verify_ct_total",
     }
     out: dict[str, float] = {}
     for line in prom_text.splitlines():
@@ -321,6 +327,7 @@ async def send_one(
     temperature: float,
     ignore_eos: bool,
     require_usage: bool,
+    capture_output_text: bool = False,
 ) -> dict[str, Any]:
     req_id = prompt_item["req_index"]
     payload: dict[str, Any] = {
@@ -340,6 +347,7 @@ async def send_one(
     itls_ms: list[float] = []
     chunks = 0
     non_empty_chars = 0
+    output_pieces: list[str] = []
     usage: dict[str, Any] | None = None
     finish_reason: str | None = None
     spec_meta: dict[str, Any] = {}
@@ -389,6 +397,7 @@ async def send_one(
                         last_tok_t = now
                         chunks += 1
                         non_empty_chars += len(text_piece)
+                        output_pieces.append(text_piece)
     except Exception as exc:
         return {"id": req_id, "ok": False, "err": f"exception: {exc}"}
 
@@ -440,9 +449,12 @@ async def send_one(
         }
 
     ttft = first_tok_t - t0
-    tpot_s = ((t1 - first_tok_t) / (out_toks - 1)) if out_toks > 1 else 0.0
+    decode_end_t = last_tok_t if (last_tok_t is not None and last_tok_t > first_tok_t) else t1
+    tpot_s = ((decode_end_t - first_tok_t) / (out_toks - 1)) if out_toks > 1 else 0.0
     itls_sorted = sorted(itls_ms)
-    return {
+    full_output = "".join(output_pieces)
+    output_sha256 = hashlib.sha256(full_output.encode("utf-8")).hexdigest()
+    rec: dict[str, Any] = {
         "id": req_id,
         "ok": True,
         "target_bpe_tokens": prompt_item["target_bpe_tokens"],
@@ -452,12 +464,73 @@ async def send_one(
         "sse_chunks": chunks,
         "usage_source": usage_source,
         "finish_reason": finish_reason,
+        "output_sha256": output_sha256,
         "ttft_s": ttft,
         "tpot_ms": tpot_s * 1000.0,
         "itl_p50_ms": percentile(itls_sorted, 0.50) if itls_sorted else 0.0,
         "itl_p95_ms": percentile(itls_sorted, 0.95) if itls_sorted else 0.0,
         "e2e_s": e2e,
         "spec_meta": spec_meta or None,
+    }
+    if capture_output_text:
+        rec["output_text"] = full_output
+    return rec
+
+
+def compare_outputs_against_baseline(
+    ok_results: list[dict[str, Any]], baseline_path: Path
+) -> dict[str, Any]:
+    """Compare greedy output hashes/texts against a baseline *_outputs.jsonl file."""
+    baseline: dict[int, dict[str, Any]] = {}
+    with baseline_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            baseline[int(obj["id"])] = obj
+
+    checked = 0
+    exact_matches = 0
+    prefix_ratios: list[float] = []
+    mismatches: list[dict[str, Any]] = []
+    for r in ok_results:
+        rid = int(r["id"])
+        ref = baseline.get(rid)
+        if ref is None:
+            continue
+        checked += 1
+        if r.get("output_sha256") == ref.get("output_sha256"):
+            exact_matches += 1
+            prefix_ratios.append(1.0)
+            continue
+        cur_txt = str(r.get("output_text", ""))
+        ref_txt = str(ref.get("output_text", ""))
+        common = 0
+        for a, b in zip(cur_txt, ref_txt):
+            if a != b:
+                break
+            common += 1
+        denom = max(len(cur_txt), len(ref_txt), 1)
+        prefix_ratios.append(common / denom)
+        if len(mismatches) < 5:
+            mismatches.append(
+                {
+                    "id": rid,
+                    "common_prefix_chars": common,
+                    "cur_len": len(cur_txt),
+                    "ref_len": len(ref_txt),
+                }
+            )
+    return {
+        "baseline_path": str(baseline_path),
+        "checked_requests": checked,
+        "exact_match_requests": exact_matches,
+        "exact_match_ratio": round(exact_matches / max(checked, 1), 4),
+        "mean_common_prefix_ratio": round(
+            sum(prefix_ratios) / max(len(prefix_ratios), 1), 4
+        ),
+        "mismatch_samples": mismatches,
     }
 
 
@@ -609,6 +682,23 @@ async def run_load(args: argparse.Namespace) -> dict[str, Any]:
                 stderr=subprocess.DEVNULL,
             )
 
+    async def _scrape_prom() -> dict[str, float] | None:
+        try:
+            text = await asyncio.to_thread(http_get_text, f"{base_url}/metrics", 3.0)
+            return parse_prometheus_gauges(text)
+        except Exception:
+            return None
+
+    prom_before = await _scrape_prom()
+    if args.profile:
+        print(
+            "[WARN] --profile is enabled on this run: CUPTI trace dump adds host/GPU "
+            "pauses. Treat throughput/TPOT/SLA as profile-attached, not a clean benchmark.",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    capture_text = bool(args.save_outputs or args.compare_outputs)
     sem = asyncio.Semaphore(args.concurrency)
     prof_triggered: dict[str, Any] = {"done": False, "resp": None, "gate": None}
     stop_event = asyncio.Event()
@@ -626,6 +716,7 @@ async def run_load(args: argparse.Namespace) -> dict[str, Any]:
                 temperature=args.temperature,
                 ignore_eos=args.ignore_eos,
                 require_usage=not args.allow_missing_usage,
+                capture_output_text=capture_text,
             )
 
     async def profile_trigger():
@@ -706,6 +797,7 @@ async def run_load(args: argparse.Namespace) -> dict[str, Any]:
                 mon_proc.kill()
 
     wall_s = time.perf_counter() - t_start
+    prom_after = await _scrape_prom()
     ok = [r for r in results if r.get("ok")]
     failed = [r for r in results if not r.get("ok")]
     err_counts: dict[str, int] = {}
@@ -715,16 +807,81 @@ async def run_load(args: argparse.Namespace) -> dict[str, Any]:
 
     total_out = sum(r["out_tokens"] for r in ok)
     total_in = sum(r["in_tokens"] for r in ok)
+    out_lens = [r["out_tokens"] for r in ok]
+    eos_early = sum(
+        1
+        for r in ok
+        if r.get("finish_reason") == "stop" and r["out_tokens"] < args.output_tokens
+    )
     ttfts = sorted(r["ttft_s"] for r in ok)
     tpots = sorted(r["tpot_ms"] for r in ok)
     e2es = sorted(r["e2e_s"] for r in ok)
 
-    # Pooled speculative stats when returned in response meta_info
+    # Pooled speculative stats: prefer per-request meta_info, then fall back to
+    # Prometheus counter delta or end-of-run gauges so spec_pooled is not silently null.
     proposed = sum((r.get("spec_meta") or {}).get("spec_num_proposed_drafts", 0) for r in ok)
     accepted = sum((r.get("spec_meta") or {}).get("spec_num_correct_drafts", 0) for r in ok)
+    spec_pooled: dict[str, Any] | None = None
+    if proposed > 0:
+        spec_pooled = {
+            "source": "response_meta_info",
+            "accepted_drafts": accepted,
+            "proposed_drafts": proposed,
+            "accept_rate": round(accepted / proposed, 4),
+        }
+    elif prom_before and prom_after:
+        d_acc = prom_after.get("spec_accepted_total", 0.0) - prom_before.get("spec_accepted_total", 0.0)
+        d_draft = prom_after.get("spec_draft_total", 0.0) - prom_before.get("spec_draft_total", 0.0)
+        d_ver = prom_after.get("spec_verify_ct_total", 0.0) - prom_before.get("spec_verify_ct_total", 0.0)
+        if d_draft > 0:
+            spec_pooled = {
+                "source": "prometheus_counter_delta",
+                "accepted_drafts": int(round(d_acc)),
+                "proposed_drafts": int(round(d_draft)),
+                "accept_rate": round(d_acc / d_draft, 4),
+                "accept_len": round((d_acc + d_ver) / d_ver, 4) if d_ver > 0 else None,
+            }
+        elif "accept_len" in prom_after or "spec_acc_rate" in prom_after:
+            spec_pooled = {
+                "source": "prometheus_end_gauge",
+                "accept_len": prom_after.get("accept_len"),
+                "accept_rate": prom_after.get("spec_acc_rate"),
+            }
+
+    if args.save_outputs:
+        outputs_file = out_dir / f"{args.tag}_outputs.jsonl"
+        with outputs_file.open("w", encoding="utf-8") as f:
+            for r in ok:
+                f.write(
+                    json.dumps(
+                        {
+                            "id": r["id"],
+                            "in_tokens": r["in_tokens"],
+                            "out_tokens": r["out_tokens"],
+                            "finish_reason": r["finish_reason"],
+                            "output_sha256": r["output_sha256"],
+                            "output_text": r.get("output_text", ""),
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+
+    correctness_check = (
+        compare_outputs_against_baseline(ok, Path(args.compare_outputs))
+        if args.compare_outputs
+        else None
+    )
+
+    # Strip bulky output_text from *_requests.json so log files remain compact.
+    results_for_log = [
+        {k: v for k, v in r.items() if k != "output_text"} for r in results
+    ]
 
     summary: dict[str, Any] = {
         "tag": args.tag,
+        "benchmark_clean": not bool(args.profile),
+        "ignore_eos": bool(args.ignore_eos),
         "arrival_mode": "poisson_open_loop" if (args.request_rate and args.request_rate > 0) else "closed_loop",
         "request_rate_qps": args.request_rate,
         "concurrency": args.concurrency,
@@ -738,6 +895,9 @@ async def run_load(args: argparse.Namespace) -> dict[str, Any]:
         "wall_s": round(wall_s, 3),
         "total_in_tokens": total_in,
         "total_out_tokens": total_out,
+        "min_out_tokens": min(out_lens) if out_lens else 0,
+        "max_out_tokens": max(out_lens) if out_lens else 0,
+        "eos_early_stop_requests": eos_early,
         "req_s": round(len(ok) / max(wall_s, 1e-6), 4),
         "out_tok_s": round(total_out / max(wall_s, 1e-6), 2),
         "total_tok_s": round((total_in + total_out) / max(wall_s, 1e-6), 2),
@@ -756,22 +916,15 @@ async def run_load(args: argparse.Namespace) -> dict[str, Any]:
         "sla_goodput": compute_sla_goodput(
             ok, wall_s, args.sla_ttft_s, args.sla_tpot_ms, args.sla_e2e_s
         ),
-        "spec_pooled": (
-            {
-                "accepted_drafts": accepted,
-                "proposed_drafts": proposed,
-                "accept_rate": round(accepted / proposed, 4),
-            }
-            if proposed > 0
-            else None
-        ),
+        "spec_pooled": spec_pooled,
+        "correctness_check": correctness_check,
         "profile_triggered": prof_triggered,
     }
     (out_dir / f"{args.tag}_summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
     )
     (out_dir / f"{args.tag}_requests.json").write_text(
-        json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8"
+        json.dumps(results_for_log, indent=2, ensure_ascii=False), encoding="utf-8"
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False), flush=True)
     return summary
@@ -809,6 +962,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--output-tokens", type=int, default=512)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--ignore-eos", action="store_true")
+    ap.add_argument(
+        "--save-outputs",
+        action="store_true",
+        help="Write per-request output texts and SHA-256 hashes to <tag>_outputs.jsonl for correctness gating",
+    )
+    ap.add_argument(
+        "--compare-outputs",
+        default=None,
+        help="Path to a baseline *_outputs.jsonl file to verify greedy output parity",
+    )
+    ap.add_argument(
+        "--repeats",
+        type=int,
+        default=1,
+        help="Number of repeated runs to quantify mean/std variance (default: 1)",
+    )
     ap.add_argument("--allow-prefix-sharing", action="store_true")
     ap.add_argument("--allow-missing-usage", action="store_true")
     ap.add_argument("--no-flush-cache", action="store_true")
@@ -841,7 +1010,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_arg_parser().parse_args()
-    asyncio.run(run_load(args))
+    repeats = max(1, int(args.repeats))
+    if repeats == 1:
+        asyncio.run(run_load(args))
+        return
+    base_tag = args.tag
+    summaries: list[dict[str, Any]] = []
+    for rep in range(1, repeats + 1):
+        args.tag = f"{base_tag}_r{rep}"
+        summaries.append(asyncio.run(run_load(args)))
+    out_vals = [float(s["out_tok_s"]) for s in summaries]
+    tpot_vals = [float(s["tpot_p50_ms"]) for s in summaries]
+    ttft_vals = [float(s["ttft_p50_s"]) for s in summaries]
+    agg = {
+        "tag": base_tag,
+        "repeats": repeats,
+        "benchmark_clean": all(bool(s.get("benchmark_clean", True)) for s in summaries),
+        "out_tok_s_mean": round(statistics.mean(out_vals), 2),
+        "out_tok_s_std": round(statistics.stdev(out_vals), 2) if len(out_vals) > 1 else 0.0,
+        "tpot_p50_ms_mean": round(statistics.mean(tpot_vals), 2),
+        "tpot_p50_ms_std": round(statistics.stdev(tpot_vals), 2) if len(tpot_vals) > 1 else 0.0,
+        "ttft_p50_s_mean": round(statistics.mean(ttft_vals), 3),
+        "ttft_p50_s_std": round(statistics.stdev(ttft_vals), 3) if len(ttft_vals) > 1 else 0.0,
+        "runs": [s["tag"] for s in summaries],
+    }
+    out_dir = Path(args.out_dir)
+    (out_dir / f"{base_tag}_repeats_summary.json").write_text(
+        json.dumps(agg, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    print(json.dumps(agg, indent=2, ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":

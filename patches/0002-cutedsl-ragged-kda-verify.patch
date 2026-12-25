@@ -195,7 +195,7 @@
 +                f"DSpARK KDA MTP ragged verify requires N>0, T>=1, 0<=num_spec<=7; "
 +                f"got T={T}, N={N}, num_spec={num_spec}"
 +            )
-+        is_ragged = T != N * (1 + num_spec)
++        is_ragged = True
      if recurrent_state.shape[1:] != (H, TILE_K, TILE_K):
          raise ValueError("expected recurrent state layout [pool, H, V=128, K=128]")
      if (
