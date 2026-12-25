@@ -204,7 +204,7 @@
              raise ValueError("expected output-norm gate=bf16 and weight=fp32")
      block_threads = _block_threads(H=H, N=N)
 -    out = torch.empty_like(x_v)
-+    out = torch.zeros_like(x_v) if is_ragged else torch.empty_like(x_v)
++    out = torch.zeros_like(x_v)
      args = (
          recurrent_state,
          x_q,
