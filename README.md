@@ -1,24 +1,25 @@
 <h1 align="center">DSpark Serving Benchmark</h1>
 
 <p align="center">
-  <strong>Speculative decoding, CuTeDSL kernel fusion &amp; high-concurrency optimization for Kimi-K3 on NVIDIA B300</strong>
+  <strong>Full-stack speculative decoding, SM100 CuTeDSL kernel fusion &amp; serving architecture study for Kimi-K3 (2.8T) on 8× NVIDIA B300</strong>
 </p>
 
 <p align="center">
-  8× B300 (NV18) &nbsp;·&nbsp; Kimi-K3 MXFP4 (2.8T) &nbsp;·&nbsp; SGLang &nbsp;·&nbsp; ReplaySSM &nbsp;·&nbsp; CuTeDSL Ragged KDA &nbsp;·&nbsp; Auto-SPS &nbsp;·&nbsp; DCP=4
+  8× B300 (NV18) &nbsp;·&nbsp; Kimi-K3 MXFP4 (69 KDA + 23 MLA) &nbsp;·&nbsp; SGLang &nbsp;·&nbsp; CuTeDSL Ragged KDA &nbsp;·&nbsp; Auto-SPS &nbsp;·&nbsp; DCP=4
 </p>
 
 <p align="center">
-  <a href="#healthy-nv18-benchmark-2026-12-24--12-25">Healthy NV18 Benchmark</a> &nbsp;·&nbsp;
-  <a href="#kernel--architecture-findings">Kernel &amp; Arch Findings</a> &nbsp;·&nbsp;
+  <a href="#production-decision-guide-18b300">Deployment Playbook</a> &nbsp;·&nbsp;
+  <a href="#four-engineering-breakthroughs">Key Breakthroughs</a> &nbsp;·&nbsp;
+  <a href="#healthy-nv18-benchmark-14-arms--72-cases">14-Arm Benchmark</a> &nbsp;·&nbsp;
   <a href="#upstream-sglang-contributions">Upstream PRs</a> &nbsp;·&nbsp;
-  <a href="#reproduce">Reproduce</a> &nbsp;·&nbsp;
+  <a href="#reproduce--audit">Reproduce</a> &nbsp;·&nbsp;
   <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 ---
 
-A full-stack real-hardware study of **Kimi-K3 MXFP4 (2.8T, 69 KDA + 23 MLA layers)** on **8× NVIDIA B300 SXM6 AC (275 GiB/GPU)**—spanning NVLink hardware diagnostics & recovery, **14-arm controlled benchmarks (72 timed cases, Exact BPE, 0 failures)**, clean-vs-profiling isolation, deterministic greedy parity verification, **CuTeDSL Ragged KDA kernel fusion**, **Dispersed-Page Auto-SPS**, **DSpark vs DFlash2**, **TP8 vs EP8 MegaMoE**, and single-variable **DCP=1 vs DCP=4** 16K–64K scaling.
+An end-to-end, hardware-verified serving optimization study of **Kimi-K3 MXFP4 (2.8T total, hybrid 69-layer KDA linear attention + 23-layer MLA)** on a single **8× NVIDIA B300 SXM6 AC (275 GiB/GPU)** node—combining NVLink hardware fault diagnosis, **14 controlled arms (72 timed cases, Exact BPE, 0 failures)**, clean-vs-profiling isolation, deterministic NoSpec parity verification, **SM100 CuTeDSL Ragged KDA kernel fusion**, and **Dispersed-Page Auto-SPS**.
 
 <table>
   <tr>
@@ -29,11 +30,43 @@ A full-stack real-hardware study of **Kimi-K3 MXFP4 (2.8T, 69 KDA + 23 MLA layer
   </tr>
 </table>
 
-> **Hardware Timeline & Audit Closure:** Earlier archived studies ([2026-11-28](results/kimi_k3_b300_20261128/README.md) and [2026-12-08](results/kimi_k3_b300_20261208/README.md)) were recorded while **GPU 1 NVLink was `inActive`** (`28.8 GB/s` P2P fallback to PCIe/NCCL). After restoring the full **8×8 `NV18` mesh** (`465–530 GB/s` P2P, `59.3 µs` 512-tok AllReduce, 0 NCCL in TP8 decode), the [2026-12-24 / 12-25 NV18 suite](results/kimi_k3_b300_20261224_nv18/README.md) established 14 controlled arms (72 timed cases, 0 failures) with strict input/output length enforcement, total-request SLA denominators, clean `c64` runs, deterministic NoSpec parity reports, compressed request-level evidence, and structured trace JSON ([`summary.json`](results/kimi_k3_b300_20261224_nv18/summary.json)).
+> **Hardware Timeline & Audit Provenance:** Earlier archived runs ([2026-11-28](results/kimi_k3_b300_20261128/README.md), [2026-12-08](results/kimi_k3_b300_20261208/README.md)) were recorded while **GPU 1 NVLink was `inActive`** (`28.8 GB/s` P2P fallback to PCIe/NCCL). After restoring the full **8×8 `NV18` mesh** (`465–530 GB/s` P2P, `59.3 µs` 512-tok AllReduce, 0 NCCL in TP8 decode), the [2026-12-24 / 12-25 NV18 suite](results/kimi_k3_b300_20261224_nv18/README.md) completed 14 controlled arms with strict input/output length enforcement, total-request SLA denominators, clean `c64` measurements, deterministic NoSpec parity reports, compressed per-request logs (`*_requests.json.gz`), and structured TP0 trace attribution ([`summary.json`](results/kimi_k3_b300_20261224_nv18/summary.json)).
 
-## Healthy NV18 Benchmark (2026-12-24 / 12-25)
+## Production Decision Guide (1×8×B300)
 
-All runs use real ShareGPT dialogues with **Exact BPE** (`decode → encode` converged), strict server `usage` and length validation, and zero request failures across all 72 timed cases (`zkln-node-214-5-5-1`, SGLang `0.5.24`, FlashInfer `0.7.3`, PyTorch `2.14.1+cu130`).
+| Target Workload | Recommended Config | Hardware-Verified Verdict |
+| :--- | :--- | :--- |
+| **Low-latency interactive (`C1–C16`, `8K–16K`)** | **TP8 + Static DSpark** (`FP8 KV`, `FP32 SSM`, `m360`, `mem=0.90`) | **312.3 tok/s (`2.42 ms` TPOT)** at C1 (**2.69×** vs `nospec_fp8`), avoiding ragged host/planner overhead at tiny batches |
+| **High-concurrency serving (`C64–C128`, `2K–8K`)** | **TP8 + Compact Ragged DSpark + CuTeDSL KDA (`#61283`) + Dispersed-Page Auto-SPS (`0003`)** | **1,661.4 tok/s (`27.61 ms` TPOT)** on Clean `c64_8k1k` (**+33.3%** pure spec, overtaking Clean Static `1,635.3`); **2,387.5 tok/s** on `c128_2k512` (**+51.9%** pure spec) |
+| **Long-context serving (`16K–64K`, `ctx=65536`)** | **TP8 + DCP=4 (`cutedsl_mla`) + DSpark** | Triples logical KV pool to **3.30M tokens (3.0×)** with **zero negative comm tax**—single-variable **+1.8% → +1.9% → +7.8%** over `TP8 + DCP=1`, **100% SLA** at 32K/64K |
+| **Avoid on single-node 8×B300** | **EP8 DeepGEMM MegaMoE** & **DFlash2 (MLA Triton draft)** | Single-node EP8 disables `K3 AR Fusion` (3,690 NCCL calls, **−35% to −53%** vs TP8); DFlash2 Triton draft takes `13.2 ms/step` (**23×** slower than DSpark `trtllm_mha`) |
+
+## Four Engineering Breakthroughs
+
+### 1. CuTeDSL Ragged KDA Kernel Fusion ([PR #61283](https://github.com/sgl-project/sglang/pull/61283) · [`0002` patch](patches/0002-cutedsl-ragged-kda-verify.patch))
+- **Debunked a false collective alarm:** Per-call, all-8-rank trace analysis proved an apparent 8.5× `twoshotAllreduceKernel` spike was merely a step-0 profiler alignment barrier (`24–39 µs` steady-state).
+- **Root-caused a 4.5× silent fallback:** `kda_backend.py` unconditionally rejected `ragged_layout` and `kda_decode_mtp.py` required `T % N == 0`, forcing all **69 KDA layers** in Compact mode onto 20+ unfused Triton/elementwise kernels (`~126 µs/layer`).
+- **SM100 CuTeDSL kernel fixes & verification:** Enabled native varlen ragged verify with bounded `slot < 0` pad zeroing, `n_tok <= 0` PDL-safe early exit (`cp_async_wait_group(0)`), Phase 1 conv clamp fix (`T_LOOP - 1 → n_tok - 1`), Phase 3 `APPLY_ONORM` uninitialized-smem guard, and full-tier `T == N * (1 + num_spec)` uncovered-tail zeroing.
+- **Measured impact:** Single-GPU B300 regression passes **4/4 bit-exact (`max_out_err = 0.00000`)** with **5.21× (C1)** / **4.04× (C64)** layer speedup; 8×B300 E2E eliminates **11,690 kernels/10 steps** (`99.19%` GPU busy, 0 Triton fallback) and lifts Compact **+5.3% to +14.3%** across all scenarios.
+
+### 2. Auto-SPS Hardware-Aware Calibration ([PR #56290](https://github.com/sgl-project/sglang/pull/56290) · [`0003` patch](patches/0003-context-aware-diverse-router-autosps.patch))
+- **Startup auto-profiling (PR `#56290`):** Replays all 28 captured ragged verify CUDA graphs at startup and broadcasts TP0 latencies so every rank constructs a bit-identical SPS cost table with zero manual tuning.
+- **Fixed MoE routing collapse:** All-zero dummy `input_ids` routed all 512 tokens to the exact same 16 of 896 experts (`31.59 ms` underestimated cost). Deterministic diverse `input_ids` corrected the 512-tok tier to **`48.65 ms`**.
+- **Fixed Page-0 L2 cache aliasing:** Initial empty-KV / page-0 KV probes stayed L2-resident on B300 (`22.86 ns/tok`), causing long-context over-pruning. Dispersing temporary probe slots across `[1, kv_pool_size)` (with `finally:` state restoration and zero-D2H CPU `seq_lens_sum`) calibrated real HBM **`kv_slope = 14.15 ns/tok`**, lifting Clean `c64_8k1k` to a project-best **`1,661.4 tok/s`** (`27.61 ms` TPOT).
+
+### 3. Controlled Single-Variable Proof (`nospec_fp8` & `TP8 + DCP=1 vs DCP=4`)
+- **Pure speculative gain isolated (`nospec_fp8`):** Under identical FP8 KV and `mem=0.90`, FP8 KV alone contributes `+1.3%` (`c128`) and `+6.4%` (`c64`). Pure DSpark speculation adds **+51.9%** on `c128_2k512` (`1,572.1 → 2,387.5`), **+33.3%** on Clean `c64_8k1k` (`1,246.7 → 1,661.4`, TTFT `11.07s → 1.72s`), and **2.69×** on `c1_8k1k`.
+- **Single-variable DCP=4 gain (`tp8_dcp1_longctx` vs `dcp4_longctx`):** Holding TP8 / Static DSpark / FP8 KV / `ctx=65536` strictly identical, `DCP=4` delivers **+1.8% (16K)**, **+1.9% (32K)**, and **+7.8% (64K)** while expanding logical KV capacity **3.0× (`1.10M → 3.30M`)**.
+- **DSpark vs DFlash2 & TP8 vs EP8 MegaMoE:** DSpark sweeps DFlash2 **6–0 (`+6.1%` to `+19.9%`)** because DFlash2's 6-layer MLA draft runs Triton `_fwd_kernel` (`13.2 ms/step`) vs DSpark `trtllm_mha` (`0.56 ms/step`, **23× faster**). TP8 beats single-node EP8 MegaMoE by **+45% to +114%** because MegaMoE disables `K3 AR Fusion` (3,690 NCCL ops = `144.5 ms/10step`).
+
+### 4. Audit-Grade Benchmark & Correctness Harness
+- **Quantified & eliminated Profiler contamination:** Same-container comparison on `dspark_compact_ctx_sps_v3` proved mid-run 8-rank CUPTI profiling cuts throughput by **−5.5%** (`1,661.4 → 1,570.0 tok/s`) and inflates TPOT P95 by **+5.42 ms** (`57.06 → 62.48 ms`). All stage runners now isolate Clean runs from dedicated `profile_c64_8k1k` runs.
+- **Anti-silent-failure validation:** [`run_profile_window.py`](benchmark/kimi_k3_b300/run_profile_window.py) enforces Exact BPE input length (`±2`), full `max_tokens` output length under `ignore_eos=True`, and total-request SLA denominators (locked by adversarial unit tests).
+- **Deterministic NoSpec parity:** [`verify_spec_parity.py`](benchmark/kimi_k3_b300/verify_spec_parity.py) validates 8 concurrent high-accept + ReplaySSM-rollback prompts (`temperature=0, ignore_eos=True`): Compact Ragged v3 achieves **37.5% exact / 48.61% prefix** against `nospec_fp8` (≥ official Static DSpark's **25.0% / 45.02%**, `8/8` input/output lengths exact), confirming zero rollback or ragged-layout state corruption.
+
+## Healthy NV18 Benchmark (14 Arms · 72 Cases)
+
+All metrics are auto-verified from archived JSONs via [`build_nv18_report_tables.py`](benchmark/kimi_k3_b300/build_nv18_report_tables.py) (`zkln-node-214-5-5-1`, SGLang `0.5.24`, FlashInfer `0.7.3`, PyTorch `2.14.1+cu130`, 0 failures across 72 timed cases).
 
 | Arm | Configuration | `c1_8k1k` tok/s (TPOT) | `c16_8k1k` tok/s (TPOT) | `c64_8k1k` tok/s (TTFT / TPOT / SLA) | `c128_2k512` tok/s (SLA Goodput) | `qps2_2k512` tok/s (TPOT / SLA) | `c32_16k1k` tok/s (TPOT / E2E P95) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -46,23 +79,15 @@ All runs use real ShareGPT dialogues with **Exact BPE** (`decode → encode` con
 | **Arm 8b `dspark_compact_ctx_sps_v3` (Clean)** | **Dispersed-Page Auto-SPS (`14.15ns/tok`) + Fixed `0002`, Clean** | 274.6 (2.95ms) | 970.0 (11.37ms) | **1,661.4 (1.72s / 27.61ms / 96.9%)** | 2,342.0 (72.7% / 1,701.6) | 996.6 (16.71ms / 98.4%) | 876.1 (19.94ms / 36.94s) |
 | **Arm 9 `ep8_megamoe_compact`** | **EP8 DeepGEMM `fp8_fp4_mega_moe`** + `shared-tp=8`, `ctx=65536` | 129.8 (6.24ms) | 648.9 (17.58ms) | 970.5† (2.88s / 46.65ms / 57.0%) | 1,528.5 (43.8% / 668.7) | 915.2 (24.54ms / 82.8%) | 493.2 (34.35ms / 65.69s) |
 
-*See [full 14-arm report](results/kimi_k3_b300_20261224_nv18/README.md) for Arms 2, 3, 4, 7 and complete request-level archives. †Indicates historical 12-24 runs with a 10-step Profiler attached; Clean runs (`Arm 1b / 6b / 8b / 10a`) have zero Profiler overhead (`−5.5%` throughput / `+5.4ms` TPOT P95 penalty quantified on `Arm 8b`).*
+*See [full 14-arm report](results/kimi_k3_b300_20261224_nv18/README.md) for Arms 2, 3, 4, 7 and complete request-level archives. †Historical 12-24 runs with a 10-step Profiler attached.*
 
-### Single-Variable Long-Context Scaling (`16K / 32K / 64K`, `ctx=65536`, Identical TP8 + Static DSpark + FP8 KV)
+### Single-Variable Long-Context Scaling (`16K / 32K / 64K`, `ctx=65536`)
 
 | Arm | Logical KV Pool | `c32_16k1k` tok/s (TPOT / SLA) | `c16_32k1k` tok/s (TPOT / E2E P95 / SLA) | `c8_64k1k` tok/s (TPOT / E2E P95 / SLA) |
 | :--- | :---: | :---: | :---: | :---: |
 | **Arm 9 `ep8_megamoe_compact`** (`EP8 + DCP=1`) | `1.30M` tokens | 493.2 (34.35ms / 12.5%) | 263.7 (29.89ms / 61.95s / 37.5%) | 133.1 (25.09ms / 61.54s / 50.0%) |
 | **Arm 10a `tp8_dcp1_longctx`** (`TP8 + DCP=1`, Clean) | `1.10M` tokens | 868.4 (19.31ms / 84.4%) | 464.2 (16.16ms / 35.11s / 100.0%) | 253.9 (12.82ms / 32.26s / 100.0%) |
 | **Arm 10b `dcp4_longctx`** (`TP8 + DCP=4`) | **`3.30M` tokens (3.0×)** | **884.4 (+1.8%)** (20.27ms / 84.4%) | **473.1 (+1.9%)** (15.59ms / 34.44s / 100.0%) | **273.7 (+7.8%)** (13.34ms / 29.93s / 100.0%) |
-
-## Kernel & Architecture Findings
-
-1. **Pure Speculative Gain Isolated via `nospec_fp8`:** Separating FP8 KV (`+1.3%` on `c128`, `+6.4%` on `c64`) proves DSpark speculative decoding delivers **+51.9% pure throughput gain** on `c128_2k512`, **+33.3% pure gain** on Clean `c64_8k1k` (`1,246.7 → 1,661.4 tok/s`), and **2.69×** on `c1_8k1k`.
-2. **CuTeDSL Ragged KDA Fusion (`patches/0002-cutedsl-ragged-kda-verify.patch` / PR `#61283`):** Eliminated a **4.5×** fallback to 20+ unfused kernels across all 69 KDA layers. Hardened with full-tier `is_ragged=True` zeroing and `APPLY_ONORM` smem guard (**bit-exact `0.00000` max error** across all 4 B300 GPU regression cases). Deterministic parity against `nospec_fp8` matches or exceeds official Static DSpark (**37.5% exact / 48.6% prefix** vs Static **25.0% / 45.0%**).
-3. **Dispersed-Page Auto-SPS (`patches/0003-context-aware-diverse-router-autosps.patch`):** Eliminated all-zero `input_ids` MoE routing collapse (`31.59 → 48.65 ms` at 512 tokens) and page-0 L2 aliasing (`kv_slope = 14.15 ns/tok`), pushing Clean `c64_8k1k` to **`1,661.4 tok/s`** (`27.61 ms` TPOT, overtaking Clean Static FP8).
-4. **Why DSpark Sweeps DFlash2 6–0 (`+6.1%` to `+19.9%`):** DFlash2's 6-layer MLA sliding-window draft requires `triton` (`13.2 ms/step`), whereas DSpark's dense MQA runs `trtllm_mha` in **`0.56 ms/step` (23× faster)**.
-5. **Single-Node 8×B300 Verdict — TP8 Beats EP8 MegaMoE (+45% to +114%) & DCP=4 Wins Free +1.8% to +7.8%:** Single-node EP8 disables `K3 AR Fusion` (3,690 NCCL calls = `144.5 ms/10step`). Use **TP8** on 1×8×B300, and enable **DCP=4** for 16K–64K long context (`3.30M` logical KV, **+7.8%** pure gain at 64K).
 
 ## Upstream SGLang Contributions
 
@@ -71,19 +96,19 @@ All runs use real ShareGPT dialogues with **Exact BPE** (`decode → encode` con
 - **[sgl-project/sglang#56251](https://github.com/sgl-project/sglang/pull/56251)** — `[Perf] speculative: Avoid D2H sync in DSpark _run_ragged when backend skips CPU seq_lens`
 - **[sgl-project/sglang#56258](https://github.com/sgl-project/sglang/pull/56258)** — `[Fix] mem_cache: Count Mamba state cache reservation in the KV budget hint`
 
-## Reproduce
+## Reproduce & Audit
 
-Verify archived metrics, run 0-GPU adversarial harness/classifier tests, and inspect traces without GPUs:
+Re-verify all 14 arms, run 8 adversarial 0-GPU harness/classifier tests, and inspect traces without GPUs:
 
 ```bash
 git clone https://github.com/xuhuan51/dspark-spec-serving-benchmark.git
 cd dspark-spec-serving-benchmark
 python3 benchmark/kimi_k3_b300/build_nv18_report_tables.py results/kimi_k3_b300_20261224_nv18
 python3 -m unittest discover -s benchmark/kimi_k3_b300 -p 'test_*.py' -v
-python3 benchmark/kimi_k3_b300/analyze_trace.py /path/to/TP-0.trace.json.gz
+python3 benchmark/kimi_k3_b300/analyze_trace.py --json /path/to/TP-0.trace.json.gz
 ```
 
-On an 8×B300 node, run hardware preflight, reproducibly build patched overlays, execute clean benchmarks + isolated profiling, and verify NoSpec parity:
+On an 8×B300 node, run strict NVLink/ECC preflight, build reproducible patched overlays, execute clean benchmarks + isolated profiling, and verify NoSpec parity:
 
 ```bash
 bash benchmark/kimi_k3_b300/preflight_nv18_health.sh
@@ -96,8 +121,8 @@ python3 benchmark/kimi_k3_b300/verify_spec_parity.py --model /model --save cand.
 
 | Resource | Contents |
 | --- | --- |
-| [Healthy NV18 14-arm study (2026-12-24 / 12-25)](results/kimi_k3_b300_20261224_nv18/README.md) | 14 arms (72 cases, 0 failures), `nospec_fp8`, `tp8_dcp1_longctx`, Clean `c64`, parity reports, gzipped request logs & TP0 trace JSON ([`summary.json`](results/kimi_k3_b300_20261224_nv18/summary.json)) |
-| [High-concurrency profiling under degraded NVLink (2026-12-08)](results/kimi_k3_b300_20261208/README.md) | Mamba pool unlock (`39 → 72`), Compact+SPS optimization, sync-free `_run_ragged` ([`summary.json`](results/kimi_k3_b300_20261208/summary.json)) |
+| [Healthy NV18 14-arm report (2026-12-24 / 12-25)](results/kimi_k3_b300_20261224_nv18/README.md) | 14 arms (72 cases, 0 failures), `nospec_fp8`, `tp8_dcp1_longctx`, Clean `c64`, parity reports, gzipped request logs & TP0 trace JSON ([`summary.json`](results/kimi_k3_b300_20261224_nv18/summary.json)) |
+| [Degraded-NVLink profiling & Mamba unlock (2026-12-08)](results/kimi_k3_b300_20261208/README.md) | Mamba state-pool concurrency unlock (`39 → 72`), Compact+SPS optimization, sync-free `_run_ragged` ([`summary.json`](results/kimi_k3_b300_20261208/summary.json)) |
 | [Baseline paired experiment (2026-11-28)](results/kimi_k3_b300_20261128/README.md) | Initial C1 / C16 / C32 results and communication preflight ([`summary.json`](results/kimi_k3_b300_20261128/summary.json)) |
-| [Kernel & scheduler patches](patches) | `0002-cutedsl-ragged-kda-verify.patch`, `0003-context-aware-diverse-router-autosps.patch`, upstream PR patches, B300 SPS table |
+| [Kernel & scheduler patches](patches) | `0002-cutedsl-ragged-kda-verify.patch`, `0003-context-aware-diverse-router-autosps.patch`, upstream PR patches, B300 SPS cost table |
 | [Public reference](results/kimi_k3_b300_20261108/README.md) | SGLang reference using input + output tokens/s/GPU and simulated acceptance length 4.5 |
