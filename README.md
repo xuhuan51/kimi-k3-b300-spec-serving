@@ -1,4 +1,4 @@
-<h1 align="center">DSpark Serving Benchmark</h1>
+<h1 align="center">Kimi-K3 on 8×B300: Speculative Serving &amp; CuTeDSL Optimization</h1>
 
 <p align="center">
   <strong>Full-stack speculative decoding, SM100 CuTeDSL kernel fusion &amp; serving architecture study for Kimi-K3 (2.8T) on 8× NVIDIA B300</strong>
@@ -101,8 +101,8 @@ All metrics are auto-verified from archived JSONs via [`build_nv18_report_tables
 Re-verify all 14 arms, run 8 adversarial 0-GPU harness/classifier tests, and inspect traces without GPUs:
 
 ```bash
-git clone https://github.com/xuhuan51/dspark-spec-serving-benchmark.git
-cd dspark-spec-serving-benchmark
+git clone https://github.com/xuhuan51/kimi-k3-b300-spec-serving.git
+cd kimi-k3-b300-spec-serving
 python3 benchmark/kimi_k3_b300/build_nv18_report_tables.py results/kimi_k3_b300_20261224_nv18
 python3 -m unittest discover -s benchmark/kimi_k3_b300 -p 'test_*.py' -v
 python3 benchmark/kimi_k3_b300/analyze_trace.py --json /path/to/TP-0.trace.json.gz

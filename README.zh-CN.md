@@ -1,4 +1,4 @@
-<h1 align="center">DSpark Serving Benchmark</h1>
+<h1 align="center">8×B300 Kimi-K3 投机解码与 CuTeDSL 内核优化</h1>
 
 <p align="center">
   <strong>Kimi-K3 (2.8T) 在 8× NVIDIA B300 上的全栈投机解码、SM100 CuTeDSL 融合核优化与架构选型实证</strong>
@@ -101,8 +101,8 @@
 无需 GPU 即可校验全部 14 组归档数据、运行 8 项对抗与分类器单测：
 
 ```bash
-git clone https://github.com/xuhuan51/dspark-spec-serving-benchmark.git
-cd dspark-spec-serving-benchmark
+git clone https://github.com/xuhuan51/kimi-k3-b300-spec-serving.git
+cd kimi-k3-b300-spec-serving
 python3 benchmark/kimi_k3_b300/build_nv18_report_tables.py results/kimi_k3_b300_20261224_nv18
 python3 -m unittest discover -s benchmark/kimi_k3_b300 -p 'test_*.py' -v
 python3 benchmark/kimi_k3_b300/analyze_trace.py --json /path/to/TP-0.trace.json.gz
