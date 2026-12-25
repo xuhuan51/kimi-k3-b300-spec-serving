@@ -11,15 +11,19 @@ from typing import Any
 
 ARMS_ORDER = [
     ("nospec", "Arm 1 `nospec`", "Autoregressive, BF16 KV, `m=0.88`, `max_req=128`"),
+    ("nospec_fp8", "Arm 1b `nospec_fp8` (Clean)", "**Autoregressive, FP8 KV, `m=0.90`, `max_req=90`, Clean**"),
     ("dspark_static", "Arm 2 `dspark_static`", "Static DSpark, BF16 KV, `m360`, `max_req=72`"),
     ("dspark_static_bf16", "Arm 3 `dspark_static_bf16`", "Static DSpark, **BF16 SSM** + FP8 KV, `m640`, `max_req=128`"),
     ("dspark_compact_autosps", "Arm 4 `dspark_compact_autosps` (Old)", "Compact (Triton KDA fallback, Auto-SPS unapplied), FP8 KV, `m360`, `0.90`, `max_req=90`"),
     ("dflash2", "Arm 5 `dflash2`", "**DFlash2** (`block=8`, MLA `triton`), FP8 KV, FP32 SSM, `m360`, `0.90`, `max_req=90`"),
     ("dspark_static_fp8", "Arm 6 `dspark_static_fp8`", "**Static DSpark**, FP8 KV, FP32 SSM, `m360`, `0.90`, `max_req=90`"),
-    ("dspark_compact_opt", "Arm 7 `dspark_compact_opt`", "**Compact + CuTeDSL Ragged KDA + Fixed Auto-SPS (#56290)**, FP8 KV, FP32 SSM, `m360`, `0.90`, `max_req=90`"),
+    ("dspark_static_fp8_clean", "Arm 6b `dspark_static_fp8` (Clean)", "**Static DSpark, Clean `c64` (no Profiler)**, FP8 KV, `m360`, `0.90`"),
+    ("dspark_compact_opt", "Arm 7 `dspark_compact_opt`", "**Compact + CuTeDSL Ragged KDA + Fixed Auto-SPS (#56290)**, FP8 KV, `m360`, `0.90`"),
     ("dspark_compact_ctx_sps", "Arm 8 `dspark_compact_ctx_sps`", "**Arm 7 + Diverse-Router & Context-Aware Auto-SPS** (`kv_slope=22.86ns/tok`)"),
-    ("ep8_megamoe_compact", "Arm 9 `ep8_megamoe_compact`", "**EP8 DeepGEMM `fp8_fp4_mega_moe` + `shared-tp=8`** + Arm 8 overlay, `ctx=65536` (`1.30M` KV)"),
-    ("dcp4_longctx", "Arm 10 `dcp4_longctx`", "**TP8 + DCP=4 (`cutedsl_mla`, `3.30M` logical KV)**, Static DSpark, FP8 KV, `ctx=65536`"),
+    ("dspark_compact_ctx_sps_v3", "Arm 8b `dspark_compact_ctx_sps_v3` (Clean)", "**Dispersed-Page Auto-SPS (`14.15ns/tok`) + Fixed `0002`, Clean (no Profiler)**"),
+    ("ep8_megamoe_compact", "Arm 9 `ep8_megamoe_compact`", "**EP8 DeepGEMM `fp8_fp4_mega_moe` + `shared-tp=8`**, `ctx=65536` (`1.30M` KV)"),
+    ("tp8_dcp1_longctx", "Arm 10a `tp8_dcp1_longctx` (Clean)", "**TP8 + DCP=1 (`1.10M` KV)**, Static DSpark, FP8 KV, `ctx=65536`"),
+    ("dcp4_longctx", "Arm 10b `dcp4_longctx`", "**TP8 + DCP=4 (`cutedsl_mla`, `3.30M` KV)**, Static DSpark, FP8 KV, `ctx=65536`"),
 ]
 
 CASES = [
@@ -167,7 +171,8 @@ def render_markdown_tables(data: dict[str, dict[str, dict[str, Any]]]) -> str:
     lines.append("| :--- | :---: | :---: | :---: |")
     for arm_key, label in (
         ("ep8_megamoe_compact", "Arm 9 `ep8_megamoe_compact` (`DCP=1`, `1.30M` KV)"),
-        ("dcp4_longctx", "Arm 10 `dcp4_longctx` (`DCP=4`, `3.30M` KV)"),
+        ("tp8_dcp1_longctx", "Arm 10a `tp8_dcp1_longctx` (`TP8 + DCP=1`, `1.10M` KV, Clean)"),
+        ("dcp4_longctx", "Arm 10b `dcp4_longctx` (`TP8 + DCP=4`, `3.30M` KV)"),
     ):
         cases = data.get(arm_key, {})
         lines.append(

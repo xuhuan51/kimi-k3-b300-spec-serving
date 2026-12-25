@@ -23,7 +23,8 @@ TMP_PROM="${OUT_DIR}/.prom_latest.tmp"
 cleanup() {
   rm -f "${TMP_PROM}" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 0' INT TERM
 
 echo "timestamp,index,util_gpu,util_mem,mem_used_mib,mem_total_mib,power_w,temp_c,sm_clock_mhz" > "${GPU_CSV}"
 printf "ts\trunning\twaiting\ttoken_usage\tgen_tok_s\taccept_len\tspec_acc_rate\tgpu0_util\tgpu0_mem_mib\n" > "${SUMMARY_LOG}"

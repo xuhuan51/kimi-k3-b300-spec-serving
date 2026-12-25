@@ -25,7 +25,12 @@ nv18_stop_monitor() {
   fi
 }
 
+CLEANUP_DONE=0
 nv18_cleanup() {
+  if [[ "${CLEANUP_DONE}" == "1" ]]; then
+    return 0
+  fi
+  CLEANUP_DONE=1
   nv18_stop_monitor
   if [[ -n "${CONTAINER_NAME:-}" ]]; then
     echo "[$(date '+%F %T')] Cleaning up container ${CONTAINER_NAME}..."
@@ -54,11 +59,12 @@ nv18_launch_and_wait() {
   local draft_mount="$1"
   local log_grep="${2:-auto-profiled|kv_slope|sps_table|ragged-verify|mamba cache|kv cache|max_running|dflash|dspark|megamoe|dcp|cuda graph|ready to roll}"
 
-  mkdir -p "${RUN_DIR}/logs" "${RUN_DIR}/metrics" "${RUN_DIR}/profiles"
+  mkdir -p "${RUN_DIR}/logs" "${RUN_DIR}/metrics" "${RUN_DIR}/profiles" /root/.cache/sglang/flashinfer_jit_cache
   nv18_check_idle_gpus
   nv18_record_provenance
   docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
-  trap nv18_cleanup EXIT INT TERM
+  trap nv18_cleanup EXIT
+  trap 'nv18_cleanup; exit 130' INT TERM
 
   local mounts=(
     -v "${TARGET_MODEL}:/model:ro"
@@ -66,6 +72,7 @@ nv18_launch_and_wait() {
     -v "${SCRIPTS_DIR}:/scripts:ro"
     -v "${RUN_DIR}:/run"
     -v "/root/.cache/sglang/flashinfer/autotune:/root/.cache/sglang/flashinfer/autotune"
+    -v "/root/.cache/sglang/flashinfer_jit_cache:/root/.cache/sglang/.cache/flashinfer"
   )
   if [[ -n "${draft_mount}" ]]; then
     mounts+=(-v "${draft_mount}:/draft:ro")

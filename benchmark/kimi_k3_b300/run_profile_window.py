@@ -328,6 +328,9 @@ async def send_one(
     ignore_eos: bool,
     require_usage: bool,
     capture_output_text: bool = False,
+    enforce_exact_input_len: bool = False,
+    prompt_len_tolerance: int = 2,
+    enforce_ignore_eos_len: bool = True,
 ) -> dict[str, Any]:
     req_id = prompt_item["req_index"]
     payload: dict[str, Any] = {
@@ -448,6 +451,41 @@ async def send_one(
             "finish_reason": finish_reason,
         }
 
+    # Strict input length validation under exact_bpe mode (allow tiny BOS/template delta <= tolerance).
+    expected_in = int(prompt_item["target_bpe_tokens"])
+    if (
+        enforce_exact_input_len
+        and usage_source == "server_usage"
+        and abs(in_toks - expected_in) > prompt_len_tolerance
+    ):
+        return {
+            "id": req_id,
+            "ok": False,
+            "status": 200,
+            "err": f"prompt_tokens_mismatch: expected={expected_in}±{prompt_len_tolerance}, got={in_toks}",
+            "target_bpe_tokens": expected_in,
+            "in_tokens": in_toks,
+            "out_tokens": out_toks,
+            "sse_chunks": chunks,
+            "e2e_s": e2e,
+            "finish_reason": finish_reason,
+        }
+
+    # Strict output length validation when ignore_eos=True: early truncation must fail.
+    if ignore_eos and enforce_ignore_eos_len and out_toks < max_tokens:
+        return {
+            "id": req_id,
+            "ok": False,
+            "status": 200,
+            "err": f"truncated_output_under_ignore_eos: expected>={max_tokens}, got={out_toks}",
+            "target_bpe_tokens": expected_in,
+            "in_tokens": in_toks,
+            "out_tokens": out_toks,
+            "sse_chunks": chunks,
+            "e2e_s": e2e,
+            "finish_reason": finish_reason,
+        }
+
     ttft = first_tok_t - t0
     decode_end_t = last_tok_t if (last_tok_t is not None and last_tok_t > first_tok_t) else t1
     tpot_s = ((decode_end_t - first_tok_t) / (out_toks - 1)) if out_toks > 1 else 0.0
@@ -545,6 +583,7 @@ def percentile(sorted_vals: list[float], p: float) -> float:
 
 def compute_sla_goodput(
     ok_results: list[dict[str, Any]],
+    total_requests: int,
     wall_s: float,
     sla_ttft_s: float | None,
     sla_tpot_ms: float | None,
@@ -563,14 +602,17 @@ def compute_sla_goodput(
         good.append(r)
     good_out_toks = sum(r["out_tokens"] for r in good)
     denom = max(wall_s, 1e-6)
+    total_denom = max(int(total_requests), 1)
     return {
         "thresholds": {
             "ttft_s": sla_ttft_s,
             "tpot_ms": sla_tpot_ms,
             "e2e_s": sla_e2e_s,
         },
+        "total_requests": int(total_requests),
         "good_requests": len(good),
-        "good_ratio": round(len(good) / max(len(ok_results), 1), 4),
+        "good_ratio": round(len(good) / total_denom, 4),
+        "good_ratio_of_ok": round(len(good) / max(len(ok_results), 1), 4),
         "good_req_s": round(len(good) / denom, 4),
         "good_out_tok_s": round(good_out_toks / denom, 2),
     }
@@ -703,6 +745,13 @@ async def run_load(args: argparse.Namespace) -> dict[str, Any]:
     prof_triggered: dict[str, Any] = {"done": False, "resp": None, "gate": None}
     stop_event = asyncio.Event()
 
+    enforce_exact_in = bool(
+        args.prompt_mode == "exact_bpe"
+        and tokenizer.is_exact_bpe
+        and not args.allow_prompt_len_mismatch
+    )
+    enforce_ignore_eos_len = not bool(args.allow_short_output)
+
     async def worker(session: aiohttp.ClientSession, item: dict[str, Any], delay_s: float = 0.0):
         if delay_s > 0.0:
             await asyncio.sleep(delay_s)
@@ -717,6 +766,9 @@ async def run_load(args: argparse.Namespace) -> dict[str, Any]:
                 ignore_eos=args.ignore_eos,
                 require_usage=not args.allow_missing_usage,
                 capture_output_text=capture_text,
+                enforce_exact_input_len=enforce_exact_in,
+                prompt_len_tolerance=args.prompt_len_tolerance,
+                enforce_ignore_eos_len=enforce_ignore_eos_len,
             )
 
     async def profile_trigger():
@@ -914,7 +966,7 @@ async def run_load(args: argparse.Namespace) -> dict[str, Any]:
         "e2e_p95_s": round(percentile(e2es, 0.95), 3),
         "e2e_p99_s": round(percentile(e2es, 0.99), 3),
         "sla_goodput": compute_sla_goodput(
-            ok, wall_s, args.sla_ttft_s, args.sla_tpot_ms, args.sla_e2e_s
+            ok, len(results), wall_s, args.sla_ttft_s, args.sla_tpot_ms, args.sla_e2e_s
         ),
         "spec_pooled": spec_pooled,
         "correctness_check": correctness_check,
@@ -980,6 +1032,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--allow-prefix-sharing", action="store_true")
     ap.add_argument("--allow-missing-usage", action="store_true")
+    ap.add_argument(
+        "--prompt-len-tolerance",
+        type=int,
+        default=2,
+        help="Max allowed |server_prompt_tokens - target_bpe_tokens| in exact_bpe mode (default: 2 for optional BOS)",
+    )
+    ap.add_argument(
+        "--allow-prompt-len-mismatch",
+        action="store_true",
+        help="Disable strict prompt_tokens validation against target_bpe_tokens",
+    )
+    ap.add_argument(
+        "--allow-short-output",
+        action="store_true",
+        help="Disable strict output_tokens == max_tokens validation when --ignore-eos is set",
+    )
     ap.add_argument("--no-flush-cache", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--request-timeout-s", type=float, default=3600.0)

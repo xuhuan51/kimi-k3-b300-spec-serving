@@ -1,0 +1,60 @@
+{
+  "tag": "qps2_2k512",
+  "benchmark_clean": true,
+  "ignore_eos": true,
+  "arrival_mode": "poisson_open_loop",
+  "request_rate_qps": 2.0,
+  "concurrency": 128,
+  "prompt_mode": "exact_bpe",
+  "tokenizer_source": "/model",
+  "exact_bpe": true,
+  "num_requests": 64,
+  "ok_requests": 64,
+  "failed_requests": 0,
+  "error_breakdown": {},
+  "wall_s": 39.393,
+  "total_in_tokens": 131072,
+  "total_out_tokens": 32768,
+  "min_out_tokens": 512,
+  "max_out_tokens": 512,
+  "eos_early_stop_requests": 0,
+  "req_s": 1.6246,
+  "out_tok_s": 831.82,
+  "total_tok_s": 4159.09,
+  "ttft_p50_s": 0.451,
+  "ttft_p90_s": 0.766,
+  "ttft_p95_s": 0.798,
+  "ttft_p99_s": 0.989,
+  "tpot_p50_ms": 39.19,
+  "tpot_p90_ms": 46.0,
+  "tpot_p95_ms": 46.51,
+  "tpot_p99_ms": 47.11,
+  "e2e_p50_s": 20.826,
+  "e2e_p90_s": 23.945,
+  "e2e_p95_s": 24.293,
+  "e2e_p99_s": 24.573,
+  "sla_goodput": {
+    "thresholds": {
+      "ttft_s": 5.0,
+      "tpot_ms": 35.0,
+      "e2e_s": null
+    },
+    "total_requests": 64,
+    "good_requests": 20,
+    "good_ratio": 0.3125,
+    "good_ratio_of_ok": 0.3125,
+    "good_req_s": 0.5077,
+    "good_out_tok_s": 259.94
+  },
+  "spec_pooled": {
+    "source": "prometheus_end_gauge",
+    "accept_len": 0.0,
+    "accept_rate": 0.0
+  },
+  "correctness_check": null,
+  "profile_triggered": {
+    "done": false,
+    "resp": null,
+    "gate": null
+  }
+}

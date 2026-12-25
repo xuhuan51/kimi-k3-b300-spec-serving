@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import analyze_trace as at  # noqa: E402
 import build_nv18_report_tables as brt  # noqa: E402
 import run_profile_window as rpw  # noqa: E402
+import verify_spec_parity as vsp  # noqa: E402
 
 
 class MockWordTokenizer(rpw.TokenizerAdapter):
@@ -220,6 +221,10 @@ class TestRunProfileWindow(unittest.TestCase):
                     self.assertEqual(summary["total_out_tokens"], 48)
                     self.assertIsNotNone(summary["sla_goodput"])
                     self.assertEqual(summary["sla_goodput"]["good_requests"], 4)
+                    # SLA denominator MUST be total_requests (6), not ok_requests (4).
+                    self.assertEqual(summary["sla_goodput"]["total_requests"], 6)
+                    self.assertAlmostEqual(summary["sla_goodput"]["good_ratio"], round(4 / 6, 4), places=4)
+                    self.assertAlmostEqual(summary["sla_goodput"]["good_ratio_of_ok"], 1.0, places=4)
                     self.assertEqual(summary["spec_pooled"]["accepted_drafts"], 40)
                     self.assertEqual(summary["spec_pooled"]["proposed_drafts"], 56)
                     self.assertTrue(summary["profile_triggered"]["done"])
@@ -374,10 +379,125 @@ class TestRunProfileWindow(unittest.TestCase):
         if nv18_dir.is_dir():
             data = brt.load_arm_summaries(nv18_dir)
             payload = brt.build_summary_payload(data)
-            self.assertEqual(payload["totals"]["arms"], 10)
+            self.assertEqual(payload["totals"]["arms"], 14)
             self.assertEqual(payload["totals"]["failed_requests"], 0)
             self.assertAlmostEqual(payload["arms"]["dspark_static_bf16"]["c1_8k1k"]["out_tok_s"], 276.0, places=1)
             self.assertAlmostEqual(payload["arms"]["nospec"]["c64_8k1k"]["tpot_p50_ms"], 43.49, places=2)
+            self.assertAlmostEqual(payload["arms"]["nospec_fp8"]["c64_8k1k"]["out_tok_s"], 1246.7, places=1)
+            self.assertAlmostEqual(payload["arms"]["tp8_dcp1_longctx"]["c8_64k1k"]["out_tok_s"], 253.9, places=1)
+            self.assertAlmostEqual(payload["arms"]["dspark_compact_ctx_sps_v3"]["c64_8k1k"]["out_tok_s"], 1661.4, places=1)
+
+    def test_p0_1_adversarial_length_validation_and_sla_denominator(self):
+        """Reproduce the audit attack: expected 2048/512 with ignore_eos=True,
+        server returns prompt_tokens=10 / completion_tokens=1 -> MUST FAIL,
+        and SLA good_ratio MUST divide by total_requests (not ok_requests)."""
+
+        async def _run():
+            call_idx = {"n": 0}
+
+            async def handle_completions(req):
+                _ = await req.json()
+                idx = call_idx["n"]
+                call_idx["n"] += 1
+                resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+                await resp.prepare(req)
+                await resp.write(b'data: {"choices":[{"text":"x"}]}\n\n')
+                if idx == 0:
+                    # Case A: prompt_tokens truncated (10 vs expected 2048), completion_tokens=1, stop
+                    final_obj = {
+                        "choices": [{"text": "", "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 1},
+                    }
+                elif idx == 1:
+                    # Case B: prompt_tokens valid (2048), but output truncated (1 vs 512 under ignore_eos)
+                    final_obj = {
+                        "choices": [{"text": "", "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 2048, "completion_tokens": 1},
+                    }
+                elif idx == 2:
+                    # Case C: prompt_tokens valid (2048+1 BOS within tol), output full (512) -> PASS
+                    final_obj = {
+                        "choices": [{"text": "", "finish_reason": "length"}],
+                        "usage": {"prompt_tokens": 2049, "completion_tokens": 512},
+                    }
+                else:
+                    # Case D: prompt_tokens valid (2048), output full (512) -> PASS
+                    final_obj = {
+                        "choices": [{"text": "", "finish_reason": "length"}],
+                        "usage": {"prompt_tokens": 2048, "completion_tokens": 512},
+                    }
+                await resp.write(f"data: {json.dumps(final_obj)}\n\n".encode("utf-8"))
+                await resp.write(b"data: [DONE]\n\n")
+                await resp.write_eof()
+                return resp
+
+            app = web.Application()
+            app.router.add_post("/v1/completions", handle_completions)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+            try:
+                async with aiohttp.ClientSession() as session:
+                    url = f"http://127.0.0.1:{port}/v1/completions"
+                    results = []
+                    for i in range(4):
+                        r = await rpw.send_one(
+                            session=session,
+                            url=url,
+                            model="mock",
+                            prompt_item={"req_index": i, "prompt": "p", "target_bpe_tokens": 2048, "concatenated_docs": 1},
+                            max_tokens=512,
+                            temperature=0.0,
+                            ignore_eos=True,
+                            require_usage=True,
+                            enforce_exact_input_len=True,
+                            prompt_len_tolerance=2,
+                            enforce_ignore_eos_len=True,
+                        )
+                        results.append(r)
+
+                self.assertFalse(results[0]["ok"])
+                self.assertTrue(results[0]["err"].startswith("prompt_tokens_mismatch"))
+                self.assertFalse(results[1]["ok"])
+                self.assertTrue(results[1]["err"].startswith("truncated_output_under_ignore_eos"))
+                self.assertTrue(results[2]["ok"])
+                self.assertTrue(results[3]["ok"])
+
+                ok = [r for r in results if r["ok"]]
+                sla = rpw.compute_sla_goodput(ok, len(results), wall_s=1.0, sla_ttft_s=5.0, sla_tpot_ms=50.0, sla_e2e_s=None)
+                self.assertEqual(sla["total_requests"], 4)
+                self.assertEqual(sla["good_requests"], 2)
+                self.assertAlmostEqual(sla["good_ratio"], 0.5, places=4)
+                self.assertAlmostEqual(sla["good_ratio_of_ok"], 1.0, places=4)
+            finally:
+                await runner.cleanup()
+
+        import aiohttp
+        asyncio.run(_run())
+
+    def test_verify_spec_parity_compare(self):
+        base = [
+            {"id": 0, "regime": "code", "in_tokens": 20, "out_tokens": 128, "output_sha256": "aaa", "output_text": "hello world"},
+            {"id": 1, "regime": "rollback", "in_tokens": 30, "out_tokens": 128, "output_sha256": "bbb", "output_text": "abcdefghij"},
+        ]
+        cand_ok = [
+            {"id": 0, "regime": "code", "in_tokens": 20, "out_tokens": 128, "output_sha256": "aaa", "output_text": "hello world"},
+            {"id": 1, "regime": "rollback", "in_tokens": 30, "out_tokens": 128, "output_sha256": "ccc", "output_text": "abcdefghiX"},
+        ]
+        rep = vsp.compare_parity(base, cand_ok, min_exact_ratio=0.5, min_prefix_ratio=0.9)
+        self.assertTrue(rep["passed"])
+        self.assertEqual(rep["exact_match_ratio"], 0.5)
+        self.assertAlmostEqual(rep["mean_common_prefix_ratio"], 0.95, places=4)
+
+        cand_bad = [
+            {"id": 0, "regime": "code", "in_tokens": 20, "out_tokens": 128, "output_sha256": "zzz", "output_text": "completely wrong"},
+            {"id": 1, "regime": "rollback", "in_tokens": 30, "out_tokens": 128, "output_sha256": "yyy", "output_text": "wrong too"},
+        ]
+        rep_bad = vsp.compare_parity(base, cand_bad, min_exact_ratio=0.5, min_prefix_ratio=0.9)
+        self.assertFalse(rep_bad["passed"])
 
     def test_real_kimi_k3_tokenizer_if_present(self):
         model_dir = Path("/model")

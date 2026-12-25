@@ -1,0 +1,20 @@
+[2026-12-25 03:44:26 TP3] Mamba Cache is allocated. max_mamba_cache_size: 360, conv_state size: 0.64GB, ssm_state size: 18.24GB intermediate_ssm_state_cache size: 0.00GB intermediate_conv_window_cache size: 1.04GB 
+[2026-12-25 03:44:26 TP0] Mamba Cache is allocated. max_mamba_cache_size: 360, conv_state size: 0.64GB, ssm_state size: 18.24GB intermediate_ssm_state_cache size: 0.00GB intermediate_conv_window_cache size: 1.04GB 
+[2026-12-25 03:44:26 TP5] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1212352, KV size: 15.61 GB
+[2026-12-25 03:44:26 TP7] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1212352, KV size: 15.61 GB
+[2026-12-25 03:44:26 TP4] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1212352, KV size: 15.61 GB
+[2026-12-25 03:44:26 TP6] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1212352, KV size: 15.61 GB
+[2026-12-25 03:44:26 TP2] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1212352, KV size: 15.61 GB
+[2026-12-25 03:44:26 TP1] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1212352, KV size: 15.61 GB
+[2026-12-25 03:44:26 TP3] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1212352, KV size: 15.61 GB
+[2026-12-25 03:44:26 TP0] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1212352, KV size: 15.61 GB
+[2026-12-25 03:44:28 TP1] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1212352, K size: 0.72 GB, V size: 0.72 GB
+[2026-12-25 03:44:28 TP0] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1212352, K size: 0.72 GB, V size: 0.72 GB
+[2026-12-25 03:44:28 TP2] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1212352, K size: 0.72 GB, V size: 0.72 GB
+[2026-12-25 03:44:28 TP3] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1212352, K size: 0.72 GB, V size: 0.72 GB
+[2026-12-25 03:44:28 TP5] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1212352, K size: 0.72 GB, V size: 0.72 GB
+[2026-12-25 03:44:28 TP7] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1212352, K size: 0.72 GB, V size: 0.72 GB
+[2026-12-25 03:44:28 TP6] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1212352, K size: 0.72 GB, V size: 0.72 GB
+[2026-12-25 03:44:28 TP4] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1212352, K size: 0.72 GB, V size: 0.72 GB
+[2026-12-25 03:50:41 TP0] DSpark auto-profiled additive SPS table installed from 28 verify tiers (8->10.25ms, 16->11.96ms, 24->12.72ms, 32->14.02ms, 40->15.83ms, 48->16.47ms, 56->17.33ms, 64->17.94ms, 80->22.70ms, 96->25.78ms, 112->27.44ms, 128->28.23ms, 144->27.85ms, 160->30.76ms, 176->32.23ms, 192->33.45ms, 208->35.41ms, 224->35.69ms, 240->36.25ms, 256->37.33ms, 320->42.19ms, 352->43.34ms, 384->43.88ms, 416->46.30ms, 448->47.25ms, 480->47.58ms, 512->48.65ms, 576->50.83ms), 28 draft graphs (bs1->0.52ms, bs2->0.55ms, bs3->0.56ms, bs4->0.59ms, bs5->0.61ms, bs6->0.61ms, bs7->0.61ms, bs8->0.63ms, bs10->0.69ms, bs12->0.71ms, bs14->0.75ms, bs16->0.82ms, bs18->0.80ms, bs20->0.86ms, bs22->0.87ms, bs24->0.93ms, bs26->0.93ms, bs28->0.99ms, bs30->0.99ms, bs32->1.02ms, bs40->1.13ms, bs44->1.18ms, bs48->1.26ms, bs52->1.30ms, bs56->1.38ms, bs60->1.48ms, bs64->1.49ms, bs72->1.60ms), kv_slope=14.15ns/tok.
+[2026-12-25 03:50:41 TP0] max_total_num_tokens=1212352, chunked_prefill_size=16384, max_prefill_tokens=16384, max_running_requests=72, context_len=32768, available_gpu_mem=17.16 GB

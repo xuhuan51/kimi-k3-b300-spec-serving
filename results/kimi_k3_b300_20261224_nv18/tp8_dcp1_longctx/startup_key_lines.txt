@@ -1,0 +1,20 @@
+[2026-12-25 03:12:55 TP4] Mamba Cache is allocated. max_mamba_cache_size: 360, conv_state size: 0.64GB, ssm_state size: 18.24GB intermediate_ssm_state_cache size: 0.00GB intermediate_conv_window_cache size: 1.04GB 
+[2026-12-25 03:12:55 TP1] Mamba Cache is allocated. max_mamba_cache_size: 360, conv_state size: 0.64GB, ssm_state size: 18.24GB intermediate_ssm_state_cache size: 0.00GB intermediate_conv_window_cache size: 1.04GB 
+[2026-12-25 03:12:55 TP6] Mamba Cache is allocated. max_mamba_cache_size: 360, conv_state size: 0.64GB, ssm_state size: 18.24GB intermediate_ssm_state_cache size: 0.00GB intermediate_conv_window_cache size: 1.04GB 
+[2026-12-25 03:12:56 TP1] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1098240, KV size: 14.14 GB
+[2026-12-25 03:12:56 TP5] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1098240, KV size: 14.14 GB
+[2026-12-25 03:12:56 TP0] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1098240, KV size: 14.14 GB
+[2026-12-25 03:12:56 TP7] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1098240, KV size: 14.14 GB
+[2026-12-25 03:12:56 TP2] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1098240, KV size: 14.14 GB
+[2026-12-25 03:12:56 TP4] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1098240, KV size: 14.14 GB
+[2026-12-25 03:12:56 TP6] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1098240, KV size: 14.14 GB
+[2026-12-25 03:12:56 TP3] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1098240, KV size: 14.14 GB
+[2026-12-25 03:12:57 TP5] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1098240, K size: 0.65 GB, V size: 0.65 GB
+[2026-12-25 03:12:57 TP1] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1098240, K size: 0.65 GB, V size: 0.65 GB
+[2026-12-25 03:12:57 TP7] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1098240, K size: 0.65 GB, V size: 0.65 GB
+[2026-12-25 03:12:57 TP0] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1098240, K size: 0.65 GB, V size: 0.65 GB
+[2026-12-25 03:12:57 TP2] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1098240, K size: 0.65 GB, V size: 0.65 GB
+[2026-12-25 03:12:57 TP6] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1098240, K size: 0.65 GB, V size: 0.65 GB
+[2026-12-25 03:12:57 TP4] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1098240, K size: 0.65 GB, V size: 0.65 GB
+[2026-12-25 03:12:58 TP3] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 1098240, K size: 0.65 GB, V size: 0.65 GB
+[2026-12-25 03:18:40 TP0] max_total_num_tokens=1098240, chunked_prefill_size=16384, max_prefill_tokens=16384, max_running_requests=72, context_len=65536, available_gpu_mem=19.23 GB
