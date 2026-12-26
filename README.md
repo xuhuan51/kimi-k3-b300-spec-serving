@@ -62,7 +62,8 @@ An end-to-end, hardware-verified serving optimization study of **Kimi-K3 MXFP4 (
 ### 4. Audit-Grade Benchmark & Correctness Harness
 - **Quantified & eliminated Profiler contamination:** Same-container comparison on `dspark_compact_ctx_sps_v3` proved mid-run 8-rank CUPTI profiling cuts throughput by **−5.5%** (`1,661.4 → 1,570.0 tok/s`) and inflates TPOT P95 by **+5.42 ms** (`57.06 → 62.48 ms`). All stage runners now isolate Clean runs from dedicated `profile_c64_8k1k` runs.
 - **Anti-silent-failure validation:** [`run_profile_window.py`](benchmark/kimi_k3_b300/run_profile_window.py) enforces Exact BPE input length (`±2`), full `max_tokens` output length under `ignore_eos=True`, and total-request SLA denominators (locked by adversarial unit tests).
-- **Deterministic NoSpec parity:** [`verify_spec_parity.py`](benchmark/kimi_k3_b300/verify_spec_parity.py) validates 8 concurrent high-accept + ReplaySSM-rollback prompts (`temperature=0, ignore_eos=True`): Compact Ragged v3 achieves **37.5% exact / 48.61% prefix** against `nospec_fp8` (≥ official Static DSpark's **25.0% / 45.02%**, `8/8` input/output lengths exact), confirming zero rollback or ragged-layout state corruption.
+- **Deterministic NoSpec parity (HTTP text level):** [`verify_spec_parity.py`](benchmark/kimi_k3_b300/verify_spec_parity.py) validates 8 concurrent high-accept + ReplaySSM-rollback prompts (`temperature=0, ignore_eos=True`): Compact Ragged v3 achieves **37.5% exact / 48.61% prefix** against `nospec_fp8` (≥ official Static DSpark's **25.0% / 45.02%**, `8/8` input/output lengths exact).
+- **Controlled multi-step ReplaySSM state, logits & token-ID parity (B300 SM100, 2026-12-26):** Because HTTP text parity alone cannot prove ReplaySSM rollback correctness, [`verify_ragged_replayssm_parity.py`](benchmark/kimi_k3_b300/verify_ragged_replayssm_parity.py) holds real Kimi-K3 checkpoint weights (Layers `0/1/2` KDA TP8 shard, `embed_tokens`, `lm_head` `163,840`), fixed initial KV/SSM/conv states, and multi-step schedules strictly identical across **5 paths** (No-Rollback Autoregressive, Original Triton Ragged, Official Static Dense, Optimized Ragged CuTeDSL Eager & CUDA Graph), passing **6/6 positive suites + 3/3 mutation negative controls** (`0.00e+00` bit-exact SSM/conv/KV/logits & `100.0%` token IDs vs Static Dense & CUDA Graph Eager; Layer-0 SSM `0.00e+00–2.23e-5` & `0` non-tie token mismatches across 1,700+ verified tokens vs Original Triton & No-Rollback Autoregressive; `0` canary/tail/pad violations; archived in [`verify_ragged_replayssm_parity.json`](results/kimi_k3_b300_20261224_nv18/parity_and_traces/verify_ragged_replayssm_parity.json)).
 
 ## Healthy NV18 Benchmark (14 Arms · 72 Cases)
 
@@ -115,6 +116,7 @@ bash benchmark/kimi_k3_b300/preflight_nv18_health.sh
 bash benchmark/kimi_k3_b300/build_overlay_from_patches.sh compact_ctx_sps
 bash benchmark/kimi_k3_b300/run_nv18_stage2.sh dspark_compact_ctx_sps
 python3 benchmark/kimi_k3_b300/verify_spec_parity.py --model /model --save cand.jsonl --baseline nospec.jsonl
+python3 benchmark/kimi_k3_b300/verify_ragged_replayssm_parity.py --model-dir /mnt/nvme/models/moonshotai/Kimi-K3 --out-json verify_ragged_replayssm_parity.json
 ```
 
 ## Artifacts

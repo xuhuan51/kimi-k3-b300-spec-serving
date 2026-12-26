@@ -62,7 +62,8 @@
 ### 4. 可审计、防作弊、防污染的评测与正确性验证体系
 - **量化并彻底消除 Profiler 干扰**：同一容器下对比 `dspark_compact_ctx_sps_v3` 的 Clean `c64`（`1,661.4 tok/s`, TPOT P95 `57.06 ms`）与独立 `profile_c64`（`1,570.0 tok/s`, TPOT P95 `62.48 ms`），实锤中插 10 步 Profiler 压低吞吐 **`−5.5%`**、抬高 TPOT P95 **`+5.42 ms`**（正好把延迟推过 60ms SLA 红线）。所有 stage 脚本现已严格隔离 Clean 与 Profile。
 - **堵死静默失败与指标作弊口**：[`run_profile_window.py`](benchmark/kimi_k3_b300/run_profile_window.py) 强制 Exact BPE 输入长度校验（`±2`）、`ignore_eos=True` 输出长度校验及总请求 SLA 分母（全部由对抗单测锁定）。
-- **NoSpec 确定性输出对拍**：[`verify_spec_parity.py`](benchmark/kimi_k3_b300/verify_spec_parity.py) 并发验证 8 路高接受率 + 高频 ReplaySSM 回滚负载（`temperature=0, ignore_eos=True`）：Compact Ragged v3 对 `nospec_fp8` 达成 **37.5% exact / 48.61% prefix**（≥ 官方 Static DSpark 的 **25.0% / 45.02%**，`8/8` 输入输出长度 100% 匹配），实证零回滚或变长状态损坏。
+- **NoSpec 确定性输出对拍（HTTP 文本层）**：[`verify_spec_parity.py`](benchmark/kimi_k3_b300/verify_spec_parity.py) 并发验证 8 路高接受率 + 高频 ReplaySSM 回滚负载（`temperature=0, ignore_eos=True`）：Compact Ragged v3 对 `nospec_fp8` 达成 **37.5% exact / 48.61% prefix**（≥ 官方 Static DSpark 的 **25.0% / 45.02%**，`8/8` 输入输出长度 100% 匹配）。
+- **受控多步 ReplaySSM 状态回滚、Logits 与 Token ID 严格对拍（B300 SM100，2026-12-26）**：为彻底补齐“纯文本对拍无法证明状态回滚无错”的证据缺口，[`verify_ragged_replayssm_parity.py`](benchmark/kimi_k3_b300/verify_ragged_replayssm_parity.py) 加载真实 Kimi-K3 权重（Layers `0/1/2` KDA TP8 分片、`embed_tokens`、`lm_head`）并固定输入与初始 KV/SSM/Conv 状态，横向对照 **5 条生产路径**（无回滚逐 Token 自回归、原始 Triton Ragged、官方 Static Dense、优化 Ragged CuTeDSL Eager 与 CUDA Graph 复放），覆盖 `verify_len=0..8`、全拒绝回滚（`8→1`）、Stale-Ring、Padding、`NaN` 尾部、`T==N×8` 与 Radix 追踪，**6/6 正测试全过 + 3/3 注入 Bug 负对照全捕获**（对 Static Dense 与 CUDA Graph Eager 实现 SSM/Conv/KV/Logits **`0.00e+00` 比特级一致**、Token ID **100%**；对原始 Triton 与无回滚自回归 Layer-0 SSM 误差 `0.00e+00–2.23e-5`、**`0` 非平局 Token ID 错配**、哨兵/尾部/Padding 零越界；归档于 [`verify_ragged_replayssm_parity.json`](results/kimi_k3_b300_20261224_nv18/parity_and_traces/verify_ragged_replayssm_parity.json)）。
 
 ## 满血 NV18 十四臂实测（72 用例）
 
@@ -115,6 +116,7 @@ bash benchmark/kimi_k3_b300/preflight_nv18_health.sh
 bash benchmark/kimi_k3_b300/build_overlay_from_patches.sh compact_ctx_sps
 bash benchmark/kimi_k3_b300/run_nv18_stage2.sh dspark_compact_ctx_sps
 python3 benchmark/kimi_k3_b300/verify_spec_parity.py --model /model --save cand.jsonl --baseline nospec.jsonl
+python3 benchmark/kimi_k3_b300/verify_ragged_replayssm_parity.py --model-dir /mnt/nvme/models/moonshotai/Kimi-K3 --out-json verify_ragged_replayssm_parity.json
 ```
 
 ## 归档产物
